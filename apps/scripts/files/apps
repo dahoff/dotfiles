@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+# apps - Keep a list of this host's web apps, and serve a page to open, start and stop them.
+# See 'apps --help' for usage.
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DEFAULT_PORT = 7000
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+FIELDS = ("name", "port", "description", "command", "cwd")
+
+
+class AppsError(Exception):
+    """A problem to report to the user, without a traceback."""
+
+
+# ---------------------------------------------------------------- paths
+
+def config_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "apps")
+
+
+def state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "apps")
+
+
+def registry_path():
+    return os.path.join(config_dir(), "apps.json")
+
+
+def pid_path(name):
+    return os.path.join(state_dir(), name + ".pid")
+
+
+def log_path(name):
+    return os.path.join(state_dir(), name + ".log")
+
+
+def short_hostname():
+    return socket.gethostname().split(".")[0].lower()
+
+
+# ---------------------------------------------------------------- registry
+
+def load_registry():
+    path = registry_path()
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise AppsError(f"can't read {path}: {e}. Fix or move the file, then try again")
+    if not isinstance(data, list) or not all(isinstance(a, dict) for a in data):
+        raise AppsError(f"{path} should hold a JSON list of apps. Fix or move the file, then try again")
+    return data
+
+
+def save_registry(apps):
+    path = registry_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".apps-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(apps, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def find_app(apps, name):
+    for a in apps:
+        if a.get("name") == name:
+            return a
+    return None
+
+
+def _clean(name, port, description="", command="", cwd=""):
+    name = str(name or "").strip()
+    if not NAME_RE.match(name):
+        raise AppsError(f"bad name {name!r}: use letters, digits, '.', '_' and '-', starting with a letter or digit")
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise AppsError(f"bad port {port!r}: it must be a number from 1 to 65535")
+    if not 1 <= port <= 65535:
+        raise AppsError(f"bad port {port}: it must be from 1 to 65535")
+    app = {"name": name, "port": port, "description": str(description or "").strip()}
+    if str(command or "").strip():
+        app["command"] = str(command).strip()
+    if str(cwd or "").strip():
+        app["cwd"] = str(cwd).strip()
+    return app
+
+
+def _check_unique(apps, app, skip=None):
+    for a in apps:
+        if a is skip:
+            continue
+        if a.get("name") == app["name"]:
+            raise AppsError(f"there is already an app called {app['name']}")
+        if a.get("port") == app["port"]:
+            raise AppsError(f"port {app['port']} is already registered, to {a.get('name')}")
+
+
+def add_app(apps, name, port, description="", command="", cwd=""):
+    app = _clean(name, port, description, command, cwd)
+    _check_unique(apps, app)
+    return list(apps) + [app]
+
+
+def update_app(apps, old_name, **fields):
+    old = find_app(apps, old_name)
+    if old is None:
+        raise AppsError(f"no app called {old_name}")
+    merged = {k: old.get(k, "") for k in FIELDS}
+    merged.update({k: v for k, v in fields.items() if k in FIELDS})
+    app = _clean(**merged)
+    _check_unique(apps, app, skip=old)
+    if app["name"] != old_name and read_pidfile(old_name):
+        raise AppsError(f"stop {old_name} before renaming it")
+    return [app if a is old else a for a in apps]
+
+
+def remove_app(apps, name):
+    if find_app(apps, name) is None:
+        raise AppsError(f"no app called {name}")
+    return [a for a in apps if a.get("name") != name]
+
+
+# ---------------------------------------------------------------- processes
+
+_children = []  # Popen objects for apps started by this process, so they get reaped
+
+
+def _reap():
+    for p in list(_children):
+        if p.poll() is not None:
+            _children.remove(p)
+
+
+def _proc_stat(pid):
+    """(state, start time) of a process, or None if it doesn't exist."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        return rest[0], rest[19]
+    except (OSError, IndexError):
+        pass
+    if not os.path.isdir("/proc"):  # macOS: ps gives a start time of its own
+        r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True)
+        out = r.stdout.strip()
+        if r.returncode == 0 and out:
+            state, start = out.split(None, 1)
+            return state[0], start.replace(" ", "_")
+    return None
+
+
+def write_pidfile(name, pid):
+    os.makedirs(state_dir(), exist_ok=True)
+    stat = _proc_stat(pid)
+    with open(pid_path(name), "w") as f:
+        f.write(f"{pid} {stat[1] if stat else 0}\n")
+
+
+def read_pidfile(name):
+    """The pid of an app this tool started and that is still running, else None."""
+    _reap()
+    try:
+        with open(pid_path(name)) as f:
+            pid_s, start = f.read().split()
+        pid = int(pid_s)
+    except (OSError, ValueError):
+        return None
+    stat = _proc_stat(pid)
+    if stat is None or stat[0] == "Z" or stat[1] != start:
+        try:
+            os.unlink(pid_path(name))
+        except OSError:
+            pass
+        return None
+    return pid
+
+
+def port_open(port):
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, port), timeout=0.3):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            parts = f.read().split(b"\0")
+        return " ".join(p.decode(errors="replace") for p in parts if p)
+    except OSError:
+        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+        return r.stdout.strip()
+
+
+def start_app(app):
+    name = app["name"]
+    if not app.get("command"):
+        raise AppsError(f"{name} has no command to start it with. Add one with 'apps edit {name} -c CMD'")
+    if read_pidfile(name):
+        raise AppsError(f"{name} is already running")
+    if port_open(app["port"]):
+        raise AppsError(f"port {app['port']} is already in use, so {name} can't start")
+    cwd = os.path.expanduser(app.get("cwd") or "~")
+    if not os.path.isdir(cwd):
+        raise AppsError(f"{name}'s directory {cwd} doesn't exist")
+    os.makedirs(state_dir(), exist_ok=True)
+    with open(log_path(name), "ab") as log:
+        log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} starting: {app['command']}\n".encode())
+        log.flush()
+        # A new session makes the shell its process group leader, so stop can end the
+        # whole group, including anything the command starts.
+        p = subprocess.Popen(["nohup", "sh", "-c", app["command"]], cwd=cwd, stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    _children.append(p)
+    write_pidfile(name, p.pid)
+    return p.pid
+
+
+def _group_alive(pgid):
+    _reap()
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_app(name):
+    pid = read_pidfile(name)
+    if pid is None:
+        raise AppsError(f"{name} wasn't started by apps, or has already exited, so there's nothing to stop")
+    for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+        try:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            break
+        end = time.time() + wait
+        while time.time() < end and _group_alive(pid):
+            time.sleep(0.1)
+        if not _group_alive(pid):
+            break
+    try:
+        os.unlink(pid_path(name))
+    except OSError:
+        pass
+    with open(log_path(name), "ab") as log:
+        log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} stopped\n".encode())
+    return True
+
+
+def read_log(name, lines=200):
+    try:
+        with open(log_path(name), "rb") as f:
+            data = f.read()[-200_000:]
+    except OSError:
+        return ""
+    return "\n".join(data.decode(errors="replace").splitlines()[-lines:])
+
+
+# ---------------------------------------------------------------- listening ports
+
+_LOCAL = {"127.0.0.1", "::1", "0.0.0.0", "*", "::", "::ffff:127.0.0.1"}
+
+
+def parse_ss(text):
+    """Loopback and wildcard TCP listeners from 'ss -ltnpH' output: [{port, pid, cmd}]."""
+    found = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[0] != "LISTEN":
+            continue
+        addr, _, port = fields[3].rpartition(":")
+        addr = addr.strip("[]").split("%")[0]
+        if not (addr in _LOCAL or addr.startswith("127.")) or not port.isdigit():
+            continue
+        m = re.search(r'\(\("([^"]*)",pid=(\d+)', line)
+        entry = {"port": int(port), "pid": int(m.group(2)) if m else None, "cmd": m.group(1) if m else ""}
+        if entry["port"] not in found or (found[entry["port"]]["pid"] is None and entry["pid"]):
+            found[entry["port"]] = entry
+    return sorted(found.values(), key=lambda e: e["port"])
+
+
+def listeners():
+    """This user's listening ports, or None when ss isn't available."""
+    if not shutil.which("ss"):
+        return None
+    r = subprocess.run(["ss", "-ltnpH"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    out = []
+    for e in parse_ss(r.stdout):
+        if e["pid"] is None:  # ss only shows pids for our own processes
+            continue
+        e["cmd"] = cmdline(e["pid"]) or e["cmd"]
+        out.append(e)
+    return out
+
+
+def _pgid(pid):
+    try:
+        return os.getpgid(pid)
+    except OSError:
+        return None
+
+
+def status():
+    apps = load_registry()
+    found = listeners()
+    by_port = {e["port"]: e for e in found or []}
+    rows = []
+    for a in apps:
+        pid = read_pidfile(a["name"])
+        up = port_open(a["port"])
+        holder = by_port.get(a["port"])
+        if holder and pid and _pgid(holder["pid"]) == pid:
+            holder = None
+        rows.append(dict(a, state="up" if up else ("starting" if pid else "down"), pid=pid,
+                         managed=bool(pid), holder=holder,
+                         log=os.path.exists(log_path(a["name"]))))
+    registered = {a["port"] for a in apps}
+    me = os.getpid()
+    unregistered = [e for e in found or [] if e["port"] not in registered and e["pid"] != me]
+    return {"host": short_hostname(), "apps": rows, "unregistered": unregistered,
+            "ss_available": found is not None}
+
+
+# ---------------------------------------------------------------- web server
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__HOST__ apps</title>
+<style>
+:root{--bg:#fafaf9;--fg:#1c1917;--mut:#78716c;--line:#e7e5e4;--card:#fff;--acc:#2563eb;--up:#16a34a;--st:#d97706;--down:#a8a29e;--err:#dc2626}
+@media(prefers-color-scheme:dark){:root{--bg:#1c1917;--fg:#f5f5f4;--mut:#a8a29e;--line:#44403c;--card:#292524;--acc:#60a5fa;--down:#57534e}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+main{max-width:980px;margin:0 auto;padding:28px 20px 60px}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:18px}
+h1{font-size:22px;margin:0}h1 span{color:var(--mut);font-weight:400}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:28px 0 8px}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+td{padding:9px 12px;border-top:1px solid var(--line);vertical-align:middle}tr:first-child td{border-top:0}
+.dot{width:10px;height:10px;border-radius:50%;display:inline-block;background:var(--down)}
+.up .dot{background:var(--up)}.starting .dot{background:var(--st)}
+.name{font-weight:600}.name a{color:inherit;text-decoration:none}.name a:hover{color:var(--acc)}
+.port,.cmd{font-family:ui-monospace,monospace;font-size:13px;color:var(--mut)}
+.cmd{max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.desc{color:var(--mut)}.acts{text-align:right;white-space:nowrap}
+button,.btn{font:inherit;font-size:13px;padding:4px 10px;margin-left:4px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);cursor:pointer;text-decoration:none;display:inline-block}
+button:hover,.btn:hover{border-color:var(--acc)}button.primary,.btn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+button.link{border:0;background:none;color:var(--mut);padding:4px 6px}
+.empty{color:var(--mut);padding:14px 12px}
+#msg{color:var(--err);min-height:1.4em}
+dialog{border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg);padding:20px;width:min(560px,92vw)}
+dialog::backdrop{background:#0006}
+label{display:block;font-size:13px;color:var(--mut);margin:10px 0 3px}
+input{width:100%;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+.row{display:flex;gap:10px}.row>div{flex:1}.right{text-align:right;margin-top:16px}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;max-height:60vh;overflow:auto;font-size:12px;white-space:pre-wrap}
+#logdlg{width:min(900px,95vw)}
+</style></head><body><main>
+<header><h1>__HOST__ <span>apps</span></h1><button class="primary" onclick="openForm()">+ Add</button></header>
+<div id="msg"></div>
+<table id="apps"></table>
+<h2>Listening, not registered</h2>
+<table id="other"></table>
+</main>
+<dialog id="form"><form method="dialog" onsubmit="save(event)">
+<h3 id="ftitle" style="margin:0">Add an app</h3>
+<div class="row"><div><label>Name</label><input id="f_name" required></div>
+<div style="flex:0 0 110px"><label>Port</label><input id="f_port" required inputmode="numeric"></div></div>
+<label>Description</label><input id="f_description">
+<label>Command to start it (optional)</label><input id="f_command" placeholder="npm run dev">
+<label>Directory to run it in (optional, default ~)</label><input id="f_cwd" placeholder="~/git/project">
+<div id="fmsg" style="color:var(--err);margin-top:8px"></div>
+<div class="right"><button type="button" class="link" onclick="form.close()">Cancel</button><button class="primary">Save</button></div>
+</form></dialog>
+<dialog id="logdlg"><h3 id="ltitle" style="margin:0 0 10px"></h3><pre id="logtext"></pre>
+<div class="right"><button onclick="showLog(logName)">Refresh</button><button class="primary" onclick="logdlg.close()">Close</button></div></dialog>
+<script>
+const $=id=>document.getElementById(id), form=$('form'), logdlg=$('logdlg');
+let editing=null, logName=null, data=null;
+function el(tag,props={},...kids){const e=document.createElement(tag);Object.assign(e,props);for(const k of kids)e.append(k);return e}
+function btn(text,fn,cls=''){return el('button',{textContent:text,className:cls,onclick:fn})}
+async function api(path,body){
+  const r=await fetch(path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Apps':'1'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({error:r.statusText}));
+  if(!r.ok)throw new Error(j.error||r.statusText);return j}
+function link(port){return `http://localhost:${port}/`}
+async function act(path,body){$('msg').textContent='';try{await api(path,body)}catch(e){$('msg').textContent=e.message}refresh()}
+function render(){
+  const t=$('apps');t.replaceChildren();
+  if(!data.apps.length)t.append(el('tr',{},el('td',{className:'empty',textContent:'No apps registered yet. Use + Add, or Register one of the ports below.'})));
+  for(const a of data.apps){
+    const acts=el('td',{className:'acts'});
+    if(a.state==='up')acts.append(el('a',{className:'btn primary',textContent:'Open',href:link(a.port),target:'_blank'}));
+    if(a.managed)acts.append(btn('Stop',()=>act('/api/stop',{name:a.name})));
+    else if(a.state==='down'&&a.command)acts.append(btn('Launch',()=>act('/api/start',{name:a.name})));
+    if(a.log)acts.append(btn('Log',()=>showLog(a.name)));
+    acts.append(btn('Edit',()=>openForm(a),'link'),btn('Remove',()=>{if(confirm(`Remove ${a.name} from the list?`))act('/api/apps/remove',{name:a.name})},'link'));
+    let note=a.state==='starting'?'(starting)':a.description;
+    if(a.holder)note=`held by pid ${a.holder.pid}: ${a.holder.cmd}`;
+    else if(a.state==='down'&&!a.command&&!note)note='(no command)';
+    const name=a.state==='up'?el('a',{href:link(a.port),target:'_blank',textContent:a.name}):a.name;
+    t.append(el('tr',{className:a.state,title:a.command||''},
+      el('td',{style:'width:22px'},el('span',{className:'dot',title:a.state})),
+      el('td',{className:'name'},name),el('td',{className:'port',textContent:':'+a.port}),
+      el('td',{className:a.holder?'cmd':'desc',textContent:note||''}),acts))}
+  const o=$('other');o.replaceChildren();
+  if(!data.ss_available)o.append(el('tr',{},el('td',{className:'empty',textContent:"Can't list ports: the ss command isn't available on this host."})));
+  else if(!data.unregistered.length)o.append(el('tr',{},el('td',{className:'empty',textContent:'Nothing else is listening.'})));
+  for(const u of data.unregistered)o.append(el('tr',{},
+    el('td',{className:'port',style:'width:80px',textContent:':'+u.port}),el('td',{className:'cmd',textContent:u.cmd,title:u.cmd}),
+    el('td',{className:'acts'},el('a',{className:'btn',textContent:'Open',href:link(u.port),target:'_blank'}),btn('Register',()=>openForm(null,u)))))}
+async function refresh(){try{data=await api('/api/status');render()}catch(e){$('msg').textContent='Lost contact with apps: '+e.message}}
+function guessName(cmd){const w=(cmd||'').split(/\s+/).map(s=>s.split('/').pop()).filter(s=>s&&!/^(node|python3?|npm|npx|pnpm|yarn|bun|deno|sh|bash|env|-.*)$/.test(s));return (w[0]||'app').replace(/\.[a-z]+$/,'').replace(/[^A-Za-z0-9._-]/g,'-')}
+function openForm(a=null,u=null){
+  editing=a?a.name:null;$('ftitle').textContent=a?`Edit ${a.name}`:'Add an app';$('fmsg').textContent='';
+  const v=a||{name:u?guessName(u.cmd):'',port:u?u.port:'',description:'',command:u?u.cmd:'',cwd:''};
+  for(const k of ['name','port','description','command','cwd'])$('f_'+k).value=v[k]??'';
+  form.showModal()}
+async function save(ev){ev.preventDefault();
+  const body={};for(const k of ['name','port','description','command','cwd'])body[k]=$('f_'+k).value;
+  try{if(editing)await api('/api/apps/update',{old_name:editing,...body});else await api('/api/apps',body);form.close();refresh()}
+  catch(e){$('fmsg').textContent=e.message}}
+async function showLog(name){logName=name;$('ltitle').textContent=`${name} log`;
+  try{const j=await api('/api/log?name='+encodeURIComponent(name));$('logtext').textContent=j.log||'(empty)'}catch(e){$('logtext').textContent=e.message}
+  if(!logdlg.open)logdlg.showModal();const p=$('logtext');p.scrollTop=p.scrollHeight}
+refresh();setInterval(()=>{if(!form.open)refresh()},3000);
+</script></body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "apps"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _host_ok(self):
+        port = self.server.server_address[1]
+        allowed = {f"{short_hostname()}.home:{port}", f"localhost:{port}", f"127.0.0.1:{port}"}
+        return (self.headers.get("Host") or "").lower() in allowed
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "this page only answers to its own address"})
+        url = urllib.parse.urlparse(self.path)
+        try:
+            if url.path == "/":
+                return self._send(200, PAGE.replace("__HOST__", html.escape(short_hostname())), "text/html")
+            if url.path == "/api/status":
+                return self._send(200, status())
+            if url.path == "/api/log":
+                name = urllib.parse.parse_qs(url.query).get("name", [""])[0]
+                if find_app(load_registry(), name) is None:
+                    return self._send(404, {"error": f"no app called {name}"})
+                return self._send(200, {"log": read_log(name)})
+            return self._send(404, {"error": "not found"})
+        except AppsError as e:
+            return self._send(400, {"error": str(e)})
+
+    def do_POST(self):
+        # Another site's page can't add a custom header without asking first, and the Host
+        # check stops DNS rebinding, so only this page can change anything.
+        if not self._host_ok() or self.headers.get("X-Apps") != "1":
+            return self._send(403, {"error": "refused: requests must come from the apps page"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self._send(400, {"error": "the request body must be a JSON object"})
+        try:
+            path = self.path
+            if path == "/api/apps":
+                apps = add_app(load_registry(), body.get("name"), body.get("port"),
+                               body.get("description", ""), body.get("command", ""), body.get("cwd", ""))
+                save_registry(apps)
+            elif path == "/api/apps/update":
+                fields = {k: body[k] for k in FIELDS if k in body}
+                save_registry(update_app(load_registry(), body.get("old_name"), **fields))
+            elif path == "/api/apps/remove":
+                save_registry(remove_app(load_registry(), body.get("name")))
+            elif path in ("/api/start", "/api/stop"):
+                app = find_app(load_registry(), body.get("name"))
+                if app is None:
+                    return self._send(404, {"error": f"no app called {body.get('name')}"})
+                start_app(app) if path == "/api/start" else stop_app(app["name"])
+            else:
+                return self._send(404, {"error": "not found"})
+        except AppsError as e:
+            return self._send(400, {"error": str(e)})
+        return self._send(200, {"ok": True})
+
+
+def _is_apps_server(port):
+    import urllib.request
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", headers={"Host": f"localhost:{port}"})
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return "unregistered" in json.load(r)
+    except Exception:
+        return False
+
+
+def serve(port, background):
+    if port_open(port):
+        if _is_apps_server(port):
+            print(f"apps is already serving on http://localhost:{port}/")
+            return 0
+        raise AppsError(f"port {port} is in use by something else. Pick another with --port")
+    if background:
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(os.path.join(state_dir(), "server.log"), "ab") as log:
+            subprocess.Popen(["nohup", sys.executable, os.path.abspath(__file__), "serve", "--port", str(port)],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        end = time.time() + 5
+        while time.time() < end and not port_open(port):
+            time.sleep(0.1)
+        if not port_open(port):
+            raise AppsError(f"the server didn't start. See {os.path.join(state_dir(), 'server.log')}")
+        print(f"apps is serving on http://localhost:{port}/ in the background")
+        return 0
+    ThreadingHTTPServer.allow_reuse_address = True
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        raise AppsError(f"can't listen on port {port}: {e.strerror}")
+    print(f"apps is serving on http://localhost:{port}/ (and http://{short_hostname()}.home:{port}/ "
+          f"once that name points at 127.0.0.1). Ctrl-C stops it.", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+HELP = f"""\
+Usage: apps COMMAND [options]
+
+Keep a list of the web apps on this host, and serve a page that lists them, so you
+can open, register, start and stop them from a browser. Use it with proxy-browser
+from your laptop: 'proxy-browser HOST' starts the page on HOST and opens it.
+
+Commands:
+  ls                     list registered apps (up, starting or down) and the ports
+                         that are listening but not registered.
+  add NAME PORT [opts]   register an app. See 'apps add --help'.
+  edit NAME [opts]       change a registered app. See 'apps edit --help'.
+  rm NAME                remove an app from the list. It doesn't stop it.
+  start NAME             start an app with its command, in the background with nohup.
+  stop NAME              stop an app that apps started, with everything it started.
+  serve [opts]           serve the page. See 'apps serve --help'.
+
+Options:
+  -h, --help             show this help. Each command has its own --help too.
+
+What it changes:
+  - The list:            ~/.config/apps/apps.json ($XDG_CONFIG_HOME/apps).
+  - Started apps:        ~/.local/state/apps/NAME.pid and NAME.log ($XDG_STATE_HOME/apps).
+    An app keeps running after the page or your shell closes, until 'apps stop'.
+  - The page listens on 127.0.0.1 only, port {DEFAULT_PORT}, so you reach it through
+    proxy-browser's ssh proxy. To use http://HOST.home:{DEFAULT_PORT}/ rather than
+    localhost, add this line to /etc/hosts here (needs sudo):
+      127.0.0.1 {short_hostname()}.home
+
+Examples:
+  apps add review 4779 -d "claude-review" -c "claude-review serve" -C ~/git/dotfiles
+  apps start review
+  apps ls
+  apps serve --background
+"""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        sys.stderr.write(f"apps: {message}. Run 'apps --help' for usage.\n")
+        sys.exit(2)
+
+
+def sub(subs, name, usage, epilog, **kw):
+    return subs.add_parser(name, usage=usage, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter, **kw)
+
+
+def build_parser():
+    p = Parser(prog="apps", add_help=False)
+    p.add_argument("-h", "--help", action="store_true")
+    subs = p.add_subparsers(dest="cmd", parser_class=Parser)
+    sub(subs, "ls", "apps ls", "Examples:\n  apps ls", description="List registered apps and unregistered listening ports.")
+    for name in ("add", "edit"):
+        ex = ('Examples:\n  apps add docs 3000 -d "project docs" -c "npm run dev" -C ~/git/docs\n'
+              '  apps add grafana 3001 -d dashboards        (no command: can\'t be started from apps)'
+              if name == "add" else
+              'Examples:\n  apps edit docs -p 3002\n  apps edit docs -c ""        (remove the command)')
+        s = sub(subs, name, f"apps {name} NAME {'PORT ' if name == 'add' else ''}[options]", ex,
+                description="Register an app." if name == "add" else "Change a registered app. Only the options you give change.")
+        s.add_argument("name", help="short name for the app, e.g. docs: letters, digits, '.', '_' and '-'.")
+        if name == "add":
+            s.add_argument("port", help="port the app listens on, on this host.")
+        else:
+            s.add_argument("-n", "--new-name", help="rename it.")
+            s.add_argument("-p", "--port", help="change its port.")
+        s.add_argument("-d", "--description", help="one line shown on the page. Default: none.")
+        s.add_argument("-c", "--command", help="shell command that starts it, so the page can Launch it. "
+                       "Default: none, and it can't be started from apps.")
+        s.add_argument("-C", "--cwd", help="directory the command runs in. Default: your home directory.")
+    for name, what in (("rm", "Remove an app from the list. It doesn't stop it."),
+                       ("start", "Start an app with its command, in the background with nohup. Output goes to "
+                                 "~/.local/state/apps/NAME.log."),
+                       ("stop", "Stop an app that apps started, and everything it started. "
+                                "Apps you started yourself aren't touched.")):
+        s = sub(subs, name, f"apps {name} NAME", f"Examples:\n  apps {name} docs", description=what)
+        s.add_argument("name", help="the app's name, as in 'apps ls'.")
+    s = sub(subs, "serve", "apps serve [--port PORT] [--background]",
+            "Examples:\n  apps serve                 run in this terminal; Ctrl-C stops it\n"
+            "  apps serve --background    start it if it isn't already running, and return",
+            description="Serve the apps page on 127.0.0.1.")
+    s.add_argument("--port", type=int, default=DEFAULT_PORT,
+                   help=f"port for the page. Default: {DEFAULT_PORT}. Change it if something else uses it.")
+    s.add_argument("--background", action="store_true",
+                   help="start the server with nohup and return; does nothing if it's already running. "
+                        "Its output goes to ~/.local/state/apps/server.log.")
+    return p
+
+
+def print_ls():
+    st = status()
+    if not st["apps"]:
+        print("No apps registered. Add one with 'apps add NAME PORT'.")
+    w = max([len(a["name"]) for a in st["apps"]] + [4])
+    for a in st["apps"]:
+        mark = {"up": "●", "starting": "◐", "down": "○"}[a["state"]]
+        note = a["description"] or ""
+        if a["holder"]:
+            note = f"held by pid {a['holder']['pid']}: {a['holder']['cmd']}"
+        print(f"{mark} {a['name']:<{w}}  :{a['port']:<5}  {a['state']:<8}  {note}".rstrip())
+    if not st["ss_available"]:
+        print("\n(can't list other ports: the ss command isn't available)")
+    elif st["unregistered"]:
+        print("\nListening, not registered:")
+        for u in st["unregistered"]:
+            print(f"  :{u['port']:<5}  {u['cmd']}")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(HELP, end="")
+        return 0
+    args = build_parser().parse_args(argv)
+    if args.help or not args.cmd:
+        print(HELP, end="")
+        return 0
+    if args.cmd == "ls":
+        print_ls()
+    elif args.cmd == "add":
+        save_registry(add_app(load_registry(), args.name, args.port, args.description or "",
+                              args.command or "", args.cwd or ""))
+        print(f"Added {args.name}, on port {args.port}.")
+    elif args.cmd == "edit":
+        fields = {k: v for k, v in (("name", args.new_name), ("port", args.port), ("description", args.description),
+                                    ("command", args.command), ("cwd", args.cwd)) if v is not None}
+        save_registry(update_app(load_registry(), args.name, **fields))
+        print(f"Updated {fields.get('name', args.name)}.")
+    elif args.cmd == "rm":
+        save_registry(remove_app(load_registry(), args.name))
+        print(f"Removed {args.name} from the list.")
+    elif args.cmd in ("start", "stop"):
+        app = find_app(load_registry(), args.name)
+        if app is None:
+            raise AppsError(f"no app called {args.name}. 'apps ls' lists them")
+        if args.cmd == "start":
+            pid = start_app(app)
+            print(f"Started {args.name} (pid {pid}). Its output goes to {log_path(args.name)}.")
+        else:
+            stop_app(args.name)
+            print(f"Stopped {args.name}.")
+    elif args.cmd == "serve":
+        return serve(args.port, args.background)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except AppsError as e:
+        sys.stderr.write(f"apps: {e}. Run 'apps --help' for usage.\n")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
