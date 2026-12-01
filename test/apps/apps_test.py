@@ -80,8 +80,18 @@ class RegistryTests(TempHome):
             with self.assertRaises(apps.AppsError):
                 apps.add_app([], "web", bad)
 
+    def test_add_allows_spaces(self):
+        a = apps.add_app([], "My Docs", 3000)
+        self.assertEqual(a[0]["name"], "My Docs")
+        self.assertEqual(os.path.basename(apps.pid_path("My Docs")), "My-Docs.pid")
+
+    def test_add_rejects_names_that_share_files(self):
+        a = apps.add_app([], "My Docs", 3000)
+        with self.assertRaises(apps.AppsError):
+            apps.add_app(a, "My-Docs", 3001)
+
     def test_add_rejects_bad_name(self):
-        for bad in ("", "a b", "../x"):
+        for bad in ("", "   ", "a/b", "../x", ".hidden", "x" * 61, "tab\there"):
             with self.assertRaises(apps.AppsError):
                 apps.add_app([], bad, 3000)
 
@@ -205,6 +215,36 @@ class LaunchTests(TempHome):
             server.terminate()
             server.wait()
 
+    def test_terminate_unmanaged_listener(self):
+        port = free_port()
+        server = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(wait_for(lambda: apps.port_open(port)))
+            if apps.listeners() is None:
+                self.skipTest("ss not available")
+            with self.assertRaises(apps.AppsError):
+                apps.terminate_port(port, server.pid + 999999)  # not the pid on that port
+            self.assertTrue(apps.port_open(port))
+            apps.terminate_port(port, server.pid)
+            self.assertTrue(wait_for(lambda: server.poll() is not None, 6))
+        finally:
+            if server.poll() is None:
+                server.kill()
+            server.wait()
+
+    def test_terminate_nothing_listening(self):
+        with self.assertRaises(apps.AppsError):
+            apps.terminate_port(free_port(), os.getpid())
+
+    def test_start_stop_name_with_spaces(self):
+        port = free_port()
+        app = self.register("My Site", port, f"{sys.executable} -m http.server {port} --bind 127.0.0.1")
+        apps.start_app(app)
+        self.assertTrue(wait_for(lambda: self.state("My Site") == "up"))
+        apps.stop_app("My Site")
+        self.assertTrue(wait_for(lambda: not apps.port_open(port), 2))
+
     def test_stop_unmanaged_refused(self):
         self.register("web", free_port(), "")
         with self.assertRaises(apps.AppsError):
@@ -287,6 +327,17 @@ class ServerTests(TempHome):
                 return r.status, r.read().decode()
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()
+
+    def test_terminate_via_api_needs_header(self):
+        status, _ = self.request("/api/terminate", {"port": 1, "pid": 1})
+        self.assertEqual(status, 403)
+        status, body = self.request("/api/terminate", {"port": free_port(), "pid": os.getpid()},
+                                    headers={"X-Apps": "1"})
+        self.assertEqual(status, 400, body)
+
+    def test_cancel_button_closes_dialog(self):
+        _, body = self.request("/")
+        self.assertNotIn('onclick="form.close()"', body)
 
     def test_page_served(self):
         status, body = self.request("/")

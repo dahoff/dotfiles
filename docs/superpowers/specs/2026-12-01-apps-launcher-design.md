@@ -39,9 +39,9 @@ you open, register, start and stop them from the browser.
 - A page in the same browser from any other site can make koi run a command.
 - The page can be reached from anywhere other than koi itself (it's only for
   use through the ssh proxy).
-- Stop kills a process the page didn't start, or leaves the app's child
-  processes running (e.g. `npm run dev` stops but the `node` under it keeps
-  the port).
+- Stop leaves the app's child processes running (e.g. `npm run dev` stops but
+  the `node` under it keeps the port).
+- The page ends a process it didn't start without asking first.
 - Installing it needs packages beyond what hosts already have.
 
 ## Approaches
@@ -82,7 +82,10 @@ file the page can show. The cost is that you can't type into a running app.
 ]
 ```
 
-`name` and `port` are required and each must be unique. `command` and `cwd` are
+`name` and `port` are required and each must be unique. A name can have spaces
+(up to 60 characters, no `/`, not starting with `.`). Its files use the name
+with anything but letters, digits, `.`, `_` and `-` turned into `-` ("My Docs"
+→ `My-Docs.pid`), so two names that would share files are refused. `command` and `cwd` are
 optional. JSON because Python's standard library can read and write it. The
 file is written atomically (write a temp file, then rename), so the page and
 the shell can't corrupt it between them.
@@ -96,8 +99,13 @@ the shell can't corrupt it between them.
   children together. The pid file records the pid and the process's start time
   (from `/proc/<pid>/stat`), so a reused pid isn't mistaken for the app.
 - **Stop:** TERM to the process group, wait up to 5 seconds, then KILL. Only
-  for apps with a valid pid file. If the port is held by a process the page
-  didn't start, the page shows its pid and command but offers no Stop.
+  for apps with a valid pid file.
+- **Terminate** (added after first testing): for a port held by a process the
+  page didn't start, registered or not, the page shows its pid and command and
+  a Terminate button. It asks first, then sends TERM to that pid (not its
+  group, which may be a shell's job), and KILL after 5 seconds. The request
+  carries the pid the page showed, and is refused if another process now holds
+  the port. `apps terminate PORT` does the same from the shell.
 - **Up or down** comes from whether the port accepts a connection, not from
   the pid. An app launched but not yet listening shows as "starting" for as
   long as its process is alive.

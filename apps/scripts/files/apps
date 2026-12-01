@@ -17,7 +17,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_PORT = 7000
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+MAX_NAME = 60
 FIELDS = ("name", "port", "description", "command", "cwd")
 
 
@@ -41,12 +41,18 @@ def registry_path():
     return os.path.join(config_dir(), "apps.json")
 
 
+def file_key(name):
+    """The name as used in file names: runs of anything but letters, digits, '.', '_'
+    and '-' become one '-', so "My Docs" keeps its pid and log in My-Docs.pid/.log."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
+
+
 def pid_path(name):
-    return os.path.join(state_dir(), name + ".pid")
+    return os.path.join(state_dir(), file_key(name) + ".pid")
 
 
 def log_path(name):
-    return os.path.join(state_dir(), name + ".log")
+    return os.path.join(state_dir(), file_key(name) + ".log")
 
 
 def short_hostname():
@@ -93,8 +99,14 @@ def find_app(apps, name):
 
 def _clean(name, port, description="", command="", cwd=""):
     name = str(name or "").strip()
-    if not NAME_RE.match(name):
-        raise AppsError(f"bad name {name!r}: use letters, digits, '.', '_' and '-', starting with a letter or digit")
+    if not name:
+        raise AppsError("the app needs a name")
+    if len(name) > MAX_NAME:
+        raise AppsError(f"the name is too long: keep it to {MAX_NAME} characters")
+    if "/" in name or name.startswith(".") or any(ord(c) < 32 for c in name):
+        raise AppsError(f"bad name {name!r}: it can't contain '/' or start with '.'")
+    if not file_key(name):
+        raise AppsError(f"bad name {name!r}: it needs at least one letter or digit")
     try:
         port = int(port)
     except (TypeError, ValueError):
@@ -115,6 +127,8 @@ def _check_unique(apps, app, skip=None):
             continue
         if a.get("name") == app["name"]:
             raise AppsError(f"there is already an app called {app['name']}")
+        if file_key(a.get("name", "")) == file_key(app["name"]):
+            raise AppsError(f"{app['name']} is too like {a.get('name')}: they'd share log files. Pick another name")
         if a.get("port") == app["port"]:
             raise AppsError(f"port {app['port']} is already registered, to {a.get('name')}")
 
@@ -133,7 +147,7 @@ def update_app(apps, old_name, **fields):
     merged.update({k: v for k, v in fields.items() if k in FIELDS})
     app = _clean(**merged)
     _check_unique(apps, app, skip=old)
-    if app["name"] != old_name and read_pidfile(old_name):
+    if file_key(app["name"]) != file_key(old_name) and read_pidfile(old_name):
         raise AppsError(f"stop {old_name} before renaming it")
     return [app if a is old else a for a in apps]
 
@@ -256,7 +270,8 @@ def _group_alive(pgid):
 def stop_app(name):
     pid = read_pidfile(name)
     if pid is None:
-        raise AppsError(f"{name} wasn't started by apps, or has already exited, so there's nothing to stop")
+        raise AppsError(f"{name} wasn't started by apps, or has already exited, so there's nothing to stop. "
+                        f"To end whatever is on its port, use 'apps terminate PORT'")
     for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
         try:
             os.killpg(pid, sig)
@@ -274,6 +289,39 @@ def stop_app(name):
     with open(log_path(name), "ab") as log:
         log.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} stopped\n".encode())
     return True
+
+
+def _pid_alive(pid):
+    stat = _proc_stat(pid)
+    return stat is not None and stat[0] != "Z"
+
+
+def terminate_port(port, pid=None):
+    """End the process listening on PORT, whoever started it: TERM, then KILL after 5s.
+    With PID, only if that's still the process on the port (the page passes the one it showed)."""
+    found = listeners()
+    if found is None:
+        raise AppsError("can't tell which process holds the port: the ss command isn't available")
+    holder = next((e for e in found if e["port"] == int(port)), None)
+    if holder is None:
+        raise AppsError(f"nothing of yours is listening on port {port}")
+    if pid is not None and holder["pid"] != int(pid):
+        raise AppsError(f"port {port} is now held by pid {holder['pid']}, not {pid}. Refresh and try again")
+    if holder["pid"] == os.getpid():
+        raise AppsError("that's the apps page itself. Stop it with Ctrl-C or kill, not from the page")
+    target = holder["pid"]
+    for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+        try:
+            os.kill(target, sig)
+        except ProcessLookupError:
+            break
+        end = time.time() + wait
+        while time.time() < end and _pid_alive(target):
+            _reap()
+            time.sleep(0.1)
+        if not _pid_alive(target):
+            break
+    return target
 
 
 def read_log(name, lines=200):
@@ -405,7 +453,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 <h2>Listening, not registered</h2>
 <table id="other"></table>
 </main>
-<dialog id="form"><form method="dialog" onsubmit="save(event)">
+<dialog id="formdlg"><form method="dialog" onsubmit="save(event)">
 <h3 id="ftitle" style="margin:0">Add an app</h3>
 <div class="row"><div><label>Name</label><input id="f_name" required></div>
 <div style="flex:0 0 110px"><label>Port</label><input id="f_port" required inputmode="numeric"></div></div>
@@ -413,12 +461,12 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 <label>Command to start it (optional)</label><input id="f_command" placeholder="npm run dev">
 <label>Directory to run it in (optional, default ~)</label><input id="f_cwd" placeholder="~/git/project">
 <div id="fmsg" style="color:var(--err);margin-top:8px"></div>
-<div class="right"><button type="button" class="link" onclick="form.close()">Cancel</button><button class="primary">Save</button></div>
+<div class="right"><button type="button" class="link" onclick="formDlg.close()">Cancel</button><button class="primary">Save</button></div>
 </form></dialog>
 <dialog id="logdlg"><h3 id="ltitle" style="margin:0 0 10px"></h3><pre id="logtext"></pre>
 <div class="right"><button onclick="showLog(logName)">Refresh</button><button class="primary" onclick="logdlg.close()">Close</button></div></dialog>
 <script>
-const $=id=>document.getElementById(id), form=$('form'), logdlg=$('logdlg');
+const $=id=>document.getElementById(id), formDlg=$('formdlg'), logdlg=$('logdlg');
 let editing=null, logName=null, data=null;
 function el(tag,props={},...kids){const e=document.createElement(tag);Object.assign(e,props);for(const k of kids)e.append(k);return e}
 function btn(text,fn,cls=''){return el('button',{textContent:text,className:cls,onclick:fn})}
@@ -435,6 +483,7 @@ function render(){
     const acts=el('td',{className:'acts'});
     if(a.state==='up')acts.append(el('a',{className:'btn primary',textContent:'Open',href:link(a.port),target:'_blank'}));
     if(a.managed)acts.append(btn('Stop',()=>act('/api/stop',{name:a.name})));
+    else if(a.holder)acts.append(terminate(a.holder,a.port));
     else if(a.state==='down'&&a.command)acts.append(btn('Launch',()=>act('/api/start',{name:a.name})));
     if(a.log)acts.append(btn('Log',()=>showLog(a.name)));
     acts.append(btn('Edit',()=>openForm(a),'link'),btn('Remove',()=>{if(confirm(`Remove ${a.name} from the list?`))act('/api/apps/remove',{name:a.name})},'link'));
@@ -451,22 +500,25 @@ function render(){
   else if(!data.unregistered.length)o.append(el('tr',{},el('td',{className:'empty',textContent:'Nothing else is listening.'})));
   for(const u of data.unregistered)o.append(el('tr',{},
     el('td',{className:'port',style:'width:80px',textContent:':'+u.port}),el('td',{className:'cmd',textContent:u.cmd,title:u.cmd}),
-    el('td',{className:'acts'},el('a',{className:'btn',textContent:'Open',href:link(u.port),target:'_blank'}),btn('Register',()=>openForm(null,u)))))}
+    el('td',{className:'acts'},el('a',{className:'btn',textContent:'Open',href:link(u.port),target:'_blank'}),btn('Register',()=>openForm(null,u)),terminate(u,u.port))))}
+function terminate(h,port){return btn('Terminate',()=>{
+  if(confirm(`Terminate pid ${h.pid}, which is listening on port ${port}?\n\n${h.cmd}\n\napps didn't start it, so this ends it without its own shutdown steps.`))
+    act('/api/terminate',{port,pid:h.pid})})}
 async function refresh(){try{data=await api('/api/status');render()}catch(e){$('msg').textContent='Lost contact with apps: '+e.message}}
 function guessName(cmd){const w=(cmd||'').split(/\s+/).map(s=>s.split('/').pop()).filter(s=>s&&!/^(node|python3?|npm|npx|pnpm|yarn|bun|deno|sh|bash|env|-.*)$/.test(s));return (w[0]||'app').replace(/\.[a-z]+$/,'').replace(/[^A-Za-z0-9._-]/g,'-')}
 function openForm(a=null,u=null){
   editing=a?a.name:null;$('ftitle').textContent=a?`Edit ${a.name}`:'Add an app';$('fmsg').textContent='';
   const v=a||{name:u?guessName(u.cmd):'',port:u?u.port:'',description:'',command:u?u.cmd:'',cwd:''};
   for(const k of ['name','port','description','command','cwd'])$('f_'+k).value=v[k]??'';
-  form.showModal()}
+  formDlg.showModal()}
 async function save(ev){ev.preventDefault();
   const body={};for(const k of ['name','port','description','command','cwd'])body[k]=$('f_'+k).value;
-  try{if(editing)await api('/api/apps/update',{old_name:editing,...body});else await api('/api/apps',body);form.close();refresh()}
+  try{if(editing)await api('/api/apps/update',{old_name:editing,...body});else await api('/api/apps',body);formDlg.close();refresh()}
   catch(e){$('fmsg').textContent=e.message}}
 async function showLog(name){logName=name;$('ltitle').textContent=`${name} log`;
   try{const j=await api('/api/log?name='+encodeURIComponent(name));$('logtext').textContent=j.log||'(empty)'}catch(e){$('logtext').textContent=e.message}
   if(!logdlg.open)logdlg.showModal();const p=$('logtext');p.scrollTop=p.scrollHeight}
-refresh();setInterval(()=>{if(!form.open)refresh()},3000);
+refresh();setInterval(()=>{if(!formDlg.open)refresh()},3000);
 </script></body></html>
 """
 
@@ -532,6 +584,12 @@ class Handler(BaseHTTPRequestHandler):
                 save_registry(update_app(load_registry(), body.get("old_name"), **fields))
             elif path == "/api/apps/remove":
                 save_registry(remove_app(load_registry(), body.get("name")))
+            elif path == "/api/terminate":
+                try:
+                    port, pid = int(body.get("port")), int(body.get("pid"))
+                except (TypeError, ValueError):
+                    return self._send(400, {"error": "terminate needs a port and a pid"})
+                terminate_port(port, pid)
             elif path in ("/api/start", "/api/stop"):
                 app = find_app(load_registry(), body.get("name"))
                 if app is None:
@@ -604,6 +662,8 @@ Commands:
   rm NAME                remove an app from the list. It doesn't stop it.
   start NAME             start an app with its command, in the background with nohup.
   stop NAME              stop an app that apps started, with everything it started.
+  terminate PORT         end whatever of yours is listening on PORT, even if apps
+                         didn't start it.
   serve [opts]           serve the page. See 'apps serve --help'.
   url [--port PORT]      print the page's address: http://HOST.home:PORT/ when that name
                          points at this host, else http://localhost:PORT/. proxy-browser
@@ -651,7 +711,8 @@ def build_parser():
               'Examples:\n  apps edit docs -p 3002\n  apps edit docs -c ""        (remove the command)')
         s = sub(subs, name, f"apps {name} NAME {'PORT ' if name == 'add' else ''}[options]", ex,
                 description="Register an app." if name == "add" else "Change a registered app. Only the options you give change.")
-        s.add_argument("name", help="short name for the app, e.g. docs: letters, digits, '.', '_' and '-'.")
+        s.add_argument("name", help=f"name for the app, e.g. docs or \"My Docs\" (quote names with spaces). "
+                       f"Up to {MAX_NAME} characters, no '/'.")
         if name == "add":
             s.add_argument("port", help="port the app listens on, on this host.")
         else:
@@ -668,6 +729,11 @@ def build_parser():
                                 "Apps you started yourself aren't touched.")):
         s = sub(subs, name, f"apps {name} NAME", f"Examples:\n  apps {name} docs", description=what)
         s.add_argument("name", help="the app's name, as in 'apps ls'.")
+    s = sub(subs, "terminate", "apps terminate PORT",
+            "Examples:\n  apps terminate 8080",
+            description="End the process of yours that is listening on PORT: TERM, then KILL after 5 seconds. "
+                        "Unlike stop, it works on processes apps didn't start, and it doesn't ask first.")
+    s.add_argument("port", type=int, help="the port the process listens on, as in 'apps ls'.")
     s = sub(subs, "serve", "apps serve [--port PORT] [--background]",
             "Examples:\n  apps serve                 run in this terminal; Ctrl-C stops it\n"
             "  apps serve --background    start it if it isn't already running, and return",
@@ -744,6 +810,9 @@ def main(argv):
         else:
             stop_app(args.name)
             print(f"Stopped {args.name}.")
+    elif args.cmd == "terminate":
+        pid = terminate_port(args.port)
+        print(f"Terminated pid {pid}, which was listening on port {args.port}.")
     elif args.cmd == "serve":
         return serve(args.port, args.background)
     elif args.cmd == "url":
