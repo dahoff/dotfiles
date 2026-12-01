@@ -253,16 +253,16 @@ else
     fail "bootstrap-hosts help or errors changed"
 fi
 
-# Test 20: with no URL, proxy-browser starts and opens the host's apps page
-info "Test 20: proxy-browser opens the apps page by default"
+# Test 20: with no URL, proxy-browser starts and opens the host's proxy-hub page
+info "Test 20: proxy-browser opens the proxy-hub page by default"
 out=$(pb -p 47813 koi)
-no_apps=$(pb -p 47813 --no-apps koi)
-if grep -q '^ssh -o ConnectTimeout=10 koi .*apps\\ serve\\ --background' <<< "$out" \
+no_hub=$(pb -p 47813 --no-hub koi)
+if grep -q '^ssh -o ConnectTimeout=10 koi .*proxy-hub\\ serve\\ --background' <<< "$out" \
     && grep -q -- 'proxy-browser/koi .*http://localhost:7000/' <<< "$out" \
-    && ! grep -q 'apps\\ serve' <<< "$no_apps" && ! grep -q 'localhost:7000' <<< "$no_apps"; then
-    pass "Starts apps on the host and opens its page; --no-apps doesn't"
+    && ! grep -q 'proxy-hub\\ serve' <<< "$no_hub" && ! grep -q 'localhost:7000' <<< "$no_hub"; then
+    pass "Starts proxy-hub on the host and opens its page; --no-hub doesn't"
 else
-    fail "Unexpected proxy-browser apps output: $out // $no_apps"
+    fail "Unexpected proxy-browser proxy-hub output: $out // $no_hub"
 fi
 
 cleanup_test

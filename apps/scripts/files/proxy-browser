@@ -14,10 +14,10 @@ No tunnel per port is needed.
 Arguments:
   HOST             ssh host to browse from, as you'd pass to ssh (an alias from
                    ~/.ssh/config works). Required.
-  URL              page to open. Default: HOST's apps page, which lists its web apps
-                   (see 'apps --help' on HOST). proxy-browser starts it on HOST if it
-                   isn't running. If apps isn't installed there, the window opens on a
-                   new tab and you paste URLs into it.
+  URL              page to open. Default: HOST's proxy-hub page, which lists its web
+                   apps (see 'proxy-hub --help' on HOST). proxy-browser starts it on
+                   HOST if it isn't running. If proxy-hub isn't installed there, the
+                   window opens on a new tab and you paste URLs into it.
 
 Options:
   -p, --port PORT  local port for the SOCKS proxy. Default: HOST's DynamicForward in
@@ -25,8 +25,8 @@ Options:
                    more than one host at a time, e.g. 1081 for a second one.
   --stop           stop the background proxy that proxy-browser started for HOST (on
                    the same port), instead of opening a browser.
-  --no-apps        don't start or open the apps page; open a new tab instead, when no
-                   URL is given.
+  --no-hub         don't start or open the proxy-hub page: open a new tab instead,
+                   when no URL is given.
   -n, --dry-run    print the commands it would run, and change nothing.
   -h, --help       show this help.
 
@@ -41,8 +41,8 @@ What it changes:
       macOS:    ~/Library/Application Support/proxy-browser/HOST
       WSL:      %LOCALAPPDATA%\proxy-browser\HOST, with Windows Chrome or Edge
     Delete that folder to reset the profile.
-  - With no URL, it runs 'apps serve --background' on HOST over ssh, which starts
-    the apps page there (on 127.0.0.1:7000) and leaves it running.
+  - With no URL, it runs 'proxy-hub serve --background' on HOST over ssh, which
+    starts the proxy-hub page there (on 127.0.0.1:7000) and leaves it running.
 
 Environment:
   PROXY_BROWSER    path to the browser to run, when it isn't found or you want a
@@ -50,8 +50,8 @@ Environment:
 
 Examples:
   proxy-browser devbox http://localhost:3000/   open the app on devbox's port 3000
-  proxy-browser devbox                          open devbox's apps page
-  proxy-browser --no-apps devbox                open the devbox window, then paste URLs
+  proxy-browser devbox                          open devbox's proxy-hub page
+  proxy-browser --no-hub devbox                 open the devbox window, then paste URLs
   proxy-browser -p 1081 otherhost               a second host, on its own port
   proxy-browser --stop devbox                   stop devbox's background proxy
 EOF_USAGE
@@ -59,12 +59,12 @@ EOF_USAGE
 die() { echo "proxy-browser: $*" >&2; exit 1; }
 bad_usage() { die "$* Run 'proxy-browser --help' for usage."; }
 
-port="" stop=0 dry=0 host="" url="" use_apps=1
+port="" stop=0 dry=0 host="" url="" use_hub=1
 while (($#)); do
     case "$1" in
         -p|--port) [[ $# -ge 2 ]] || bad_usage "$1 needs a port number."; port="$2"; shift 2 ;;
         --stop) stop=1; shift ;;
-        --no-apps) use_apps=0; shift ;;
+        --no-hub) use_hub=0; shift ;;
         -n|--dry-run) dry=1; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) bad_usage "unknown option: $1." ;;
@@ -113,17 +113,17 @@ else
     fi
 fi
 
-# With no URL, open HOST's apps page: start it there, and ask it for its address
+# With no URL, open HOST's proxy-hub page: start it there, and ask it for its address
 # (HOST.home when that name points at HOST itself, else localhost).
-if [[ -z "$url" ]] && ((use_apps)); then
-    apps_cmd='PATH="$HOME/.local/bin:$PATH"; apps serve --background >/dev/null && apps url'
+if [[ -z "$url" ]] && ((use_hub)); then
+    hub_cmd='PATH="$HOME/.local/bin:$PATH"; proxy-hub serve --background >/dev/null && proxy-hub url'
     if ((dry)); then
-        run ssh -o ConnectTimeout=10 "$host" "$apps_cmd"
+        run ssh -o ConnectTimeout=10 "$host" "$hub_cmd"
         url="http://localhost:7000/"
-    elif page=$(ssh -o ConnectTimeout=10 "$host" "$apps_cmd" </dev/null 2>/dev/null) && [[ "$page" == http* ]]; then
+    elif page=$(ssh -o ConnectTimeout=10 "$host" "$hub_cmd" </dev/null 2>/dev/null) && [[ "$page" == http* ]]; then
         url="$page"
     else
-        echo "Couldn't start the apps page on $host (is the scripts app installed there?), so opening a new tab." >&2
+        echo "Couldn't start the proxy-hub page on $host (is the scripts app installed there?), so opening a new tab." >&2
     fi
 fi
 

@@ -1,4 +1,8 @@
-# Design: `apps`, a launcher page for a remote host's web apps
+# Design: `proxy-hub`, a launcher page for a remote host's web apps
+
+> Renamed from `proxy-hub` to `proxy-hub` after first testing, to pair with `proxy-browser`
+> and avoid a generic name. The header is `X-Proxy-Hub`, and the files live under
+> `~/.config/proxy-hub/` and `~/.local/state/proxy-hub/`.
 
 ## Why
 
@@ -14,7 +18,7 @@ you open, register, start and stop them from the browser.
 
 - **Register apps.** Each app has a name, a port, a description and, optionally,
   a command to launch it and a directory to run it from. You can register from
-  the page or from the shell (`apps add ...`).
+  the page or from the shell (`proxy-hub add ...`).
 - **See what's up.** Registered apps show as up or down. Ports that are listening
   but not registered show in their own list, with a Register button that fills
   in the port and the process's command line.
@@ -22,7 +26,7 @@ you open, register, start and stop them from the browser.
   from the page. An app launched this way can be stopped from the page.
 - **Open from `proxy-browser`.** `proxy-browser koi` opens the page when no URL
   is given.
-- **The same actions from the shell:** `apps add|rm|ls|start|stop|serve`.
+- **The same actions from the shell:** `proxy-hub add|rm|ls|start|stop|serve`.
 
 ## Non-goals
 
@@ -65,15 +69,15 @@ file the page can show. The cost is that you can't type into a running app.
 
 ### Pieces
 
-- `apps/scripts/files/apps`: one Python 3 script using only the standard
-  library, installed to `~/.local/bin/apps` like the other scripts. It is both
-  the command line tool and, with `apps serve`, the web server.
+- `apps/scripts/files/proxy-hub`: one Python 3 script using only the standard
+  library, installed to `~/.local/bin/proxy-hub` like the other scripts. It is both
+  the command line tool and, with `proxy-hub serve`, the web server.
 - `proxy-browser`: when no URL is given, open `http://koi.home:<port>/`
   (see Hostname), after making sure the server is running on the host.
 
 ### Registry
 
-`~/.config/apps/apps.json`, a list of entries:
+`~/.config/proxy-hub/apps.json`, a list of entries:
 
 ```json
 [
@@ -92,7 +96,7 @@ the shell can't corrupt it between them.
 
 ### State of launched apps
 
-`~/.local/state/apps/<name>.pid` and `<name>.log`.
+`~/.local/state/proxy-hub/<name>.pid` and `<name>.log`.
 
 - **Launch:** `nohup setsid sh -c "<command>" >> <name>.log 2>&1 &` in `cwd`.
   `setsid` puts it in a new process group, so stop can kill the app and its
@@ -105,7 +109,7 @@ the shell can't corrupt it between them.
   a Terminate button. It asks first, then sends TERM to that pid (not its
   group, which may be a shell's job), and KILL after 5 seconds. The request
   carries the pid the page showed, and is refused if another process now holds
-  the port. `apps terminate PORT` does the same from the shell.
+  the port. `proxy-hub terminate PORT` does the same from the shell.
 - **Up or down** comes from whether the port accepts a connection, not from
   the pid. An app launched but not yet listening shows as "starting" for as
   long as its process is alive.
@@ -118,14 +122,14 @@ owned by the current user, with each one's pid and command line from
 
 ### Server
 
-- `apps serve` listens on `127.0.0.1` only. Port 7000 by default, `--port` to
+- `proxy-hub serve` listens on `127.0.0.1` only. Port 7000 by default, `--port` to
   change it.
-- `apps serve --background` starts it with `nohup` if it isn't already running,
+- `proxy-hub serve --background` starts it with `nohup` if it isn't already running,
   and returns at once. `proxy-browser` runs this over ssh before opening the
   page, so nothing on the host has to start it at boot.
 - **Protection against other sites in the same browser:** every request that
   changes something must be a `POST` with a JSON body and the header
-  `X-Apps: 1`, and its `Host` must be `<host>.home:<port>`, `localhost:<port>` or
+  `X-Proxy-Hub: 1`, and its `Host` must be `<host>.home:<port>`, `localhost:<port>` or
   `127.0.0.1:<port>`. A browser won't send a custom header to another site
   without permission, and the `Host` check stops DNS rebinding.
 - The page is one HTML file inside the script. It refreshes the status every
@@ -134,7 +138,7 @@ owned by the current user, with each one's pid and command line from
 ### The page
 
 ```
-koi apps                                            [ + Add ]
+koi hub                                             [ + Add ]
 ─────────────────────────────────────────────────────────────
 ● claude-review   :4779  review UI        [Open] [Stop] [Log]
 ○ storybook       :6006  components       [Launch]
@@ -154,22 +158,22 @@ The page's name is `<host>.home`, where `<host>` is the short hostname
 (`koi.home` on koi), so every host gets its own (my call). With `socks5://`, koi
 resolves names, so `koi.home` needs a line in koi's `/etc/hosts`:
 `127.0.0.1 koi.home`. That needs sudo, so the scripts app
-doesn't add it. Instead, `apps` prints the line to add, and `proxy-browser`
+doesn't add it. Instead, `proxy-hub` prints the line to add, and `proxy-browser`
 checks with `ssh HOST getent hosts HOST.home` and opens
 `http://localhost:7000/` until it's there. Port 80 isn't used: a normal
 user can't listen on it.
 
 ### Command line
 
-`apps --help` follows the global script rules (usage, every option, defaults,
+`proxy-hub --help` follows the global script rules (usage, every option, defaults,
 examples, what it changes).
 
 ```
-apps ls                         registered apps, up/down, and unregistered ports
-apps add NAME PORT [-d DESC] [-c CMD] [-C DIR]
-apps rm NAME
-apps start NAME | apps stop NAME
-apps serve [--port N] [--background]
+proxy-hub ls                         registered apps, up/down, and unregistered ports
+proxy-hub add NAME PORT [-d DESC] [-c CMD] [-C DIR]
+proxy-hub rm NAME
+proxy-hub start NAME | apps stop NAME
+proxy-hub serve [--port N] [--background]
 ```
 
 ## Testing
@@ -179,12 +183,12 @@ apps serve [--port N] [--background]
 - An end-to-end test in `test/apps/test-scripts.sh`: register an app whose
   command is `python3 -m http.server`, start it, see it up, stop it, and check
   that nothing is still listening on that port.
-- A request without `X-Apps`, or with another `Host`, is refused.
+- A request without `X-Proxy-Hub`, or with another `Host`, is refused.
 
 ## Left to the builder
 
 - How the page looks, within the sketch above.
-- The name `apps` is generic: check that nothing on the hosts already uses it
+- The name `proxy-hub` is generic: check that nothing on the hosts already uses it
   (my call is to keep it, as it's short to type).
 - Where `ss` isn't installed (e.g. macOS hosts), the unregistered list is empty
   and the page says why.

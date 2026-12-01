@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# apps - Keep a list of this host's web apps, and serve a page to open, start and stop them.
-# See 'apps --help' for usage.
+# proxy-hub - Keep a list of this host's web apps, and serve a page to open, start and stop them.
+# See 'proxy-hub --help' for usage.
 import argparse
 import html
 import json
@@ -29,12 +29,12 @@ class AppsError(Exception):
 
 def config_dir():
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "apps")
+    return os.path.join(base, "proxy-hub")
 
 
 def state_dir():
     base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
-    return os.path.join(base, "apps")
+    return os.path.join(base, "proxy-hub")
 
 
 def registry_path():
@@ -160,7 +160,7 @@ def remove_app(apps, name):
 
 # ---------------------------------------------------------------- processes
 
-_children = []  # Popen objects for apps started by this process, so they get reaped
+_children = []  # Popen objects for proxy-hub started by this process, so they get reaped
 
 
 def _reap():
@@ -235,7 +235,7 @@ def cmdline(pid):
 def start_app(app):
     name = app["name"]
     if not app.get("command"):
-        raise AppsError(f"{name} has no command to start it with. Add one with 'apps edit {name} -c CMD'")
+        raise AppsError(f"{name} has no command to start it with. Add one with 'proxy-hub edit {name} -c CMD'")
     if read_pidfile(name):
         raise AppsError(f"{name} is already running")
     if port_open(app["port"]):
@@ -270,8 +270,8 @@ def _group_alive(pgid):
 def stop_app(name):
     pid = read_pidfile(name)
     if pid is None:
-        raise AppsError(f"{name} wasn't started by apps, or has already exited, so there's nothing to stop. "
-                        f"To end whatever is on its port, use 'apps terminate PORT'")
+        raise AppsError(f"{name} wasn't started by proxy-hub, or has already exited, so there's nothing to stop. "
+                        f"To end whatever is on its port, use 'proxy-hub terminate PORT'")
     for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
         try:
             os.killpg(pid, sig)
@@ -308,7 +308,7 @@ def terminate_port(port, pid=None):
     if pid is not None and holder["pid"] != int(pid):
         raise AppsError(f"port {port} is now held by pid {holder['pid']}, not {pid}. Refresh and try again")
     if holder["pid"] == os.getpid():
-        raise AppsError("that's the apps page itself. Stop it with Ctrl-C or kill, not from the page")
+        raise AppsError("that's the proxy-hub page itself. Stop it with Ctrl-C or kill, not from the page")
     target = holder["pid"]
     for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
         try:
@@ -417,7 +417,7 @@ def status():
 
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>__HOST__ apps</title>
+<title>__HOST__ hub</title>
 <style>
 :root{--bg:#fafaf9;--fg:#1c1917;--mut:#78716c;--line:#e7e5e4;--card:#fff;--acc:#2563eb;--up:#16a34a;--st:#d97706;--down:#a8a29e;--err:#dc2626}
 @media(prefers-color-scheme:dark){:root{--bg:#1c1917;--fg:#f5f5f4;--mut:#a8a29e;--line:#44403c;--card:#292524;--acc:#60a5fa;--down:#57534e}}
@@ -447,7 +447,7 @@ input{width:100%;font:inherit;padding:6px 8px;border:1px solid var(--line);borde
 pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;max-height:60vh;overflow:auto;font-size:12px;white-space:pre-wrap}
 #logdlg{width:min(900px,95vw)}
 </style></head><body><main>
-<header><h1>__HOST__ <span>apps</span></h1><button class="primary" onclick="openForm()">+ Add</button></header>
+<header><h1>__HOST__ <span>hub</span></h1><button class="primary" onclick="openForm()">+ Add</button></header>
 <div id="msg"></div>
 <table id="apps"></table>
 <h2>Listening, not registered</h2>
@@ -471,7 +471,7 @@ let editing=null, logName=null, data=null;
 function el(tag,props={},...kids){const e=document.createElement(tag);Object.assign(e,props);for(const k of kids)e.append(k);return e}
 function btn(text,fn,cls=''){return el('button',{textContent:text,className:cls,onclick:fn})}
 async function api(path,body){
-  const r=await fetch(path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Apps':'1'},body:JSON.stringify(body)});
+  const r=await fetch(path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Proxy-Hub':'1'},body:JSON.stringify(body)});
   const j=await r.json().catch(()=>({error:r.statusText}));
   if(!r.ok)throw new Error(j.error||r.statusText);return j}
 function link(port){return `http://localhost:${port}/`}
@@ -502,9 +502,9 @@ function render(){
     el('td',{className:'port',style:'width:80px',textContent:':'+u.port}),el('td',{className:'cmd',textContent:u.cmd,title:u.cmd}),
     el('td',{className:'acts'},el('a',{className:'btn',textContent:'Open',href:link(u.port),target:'_blank'}),btn('Register',()=>openForm(null,u)),terminate(u,u.port))))}
 function terminate(h,port){return btn('Terminate',()=>{
-  if(confirm(`Terminate pid ${h.pid}, which is listening on port ${port}?\n\n${h.cmd}\n\napps didn't start it, so this ends it without its own shutdown steps.`))
+  if(confirm(`Terminate pid ${h.pid}, which is listening on port ${port}?\n\n${h.cmd}\n\nproxy-hub didn't start it, so this ends it without its own shutdown steps.`))
     act('/api/terminate',{port,pid:h.pid})})}
-async function refresh(){try{data=await api('/api/status');render()}catch(e){$('msg').textContent='Lost contact with apps: '+e.message}}
+async function refresh(){try{data=await api('/api/status');render()}catch(e){$('msg').textContent='Lost contact with proxy-hub: '+e.message}}
 function guessName(cmd){const w=(cmd||'').split(/\s+/).map(s=>s.split('/').pop()).filter(s=>s&&!/^(node|python3?|npm|npx|pnpm|yarn|bun|deno|sh|bash|env|-.*)$/.test(s));return (w[0]||'app').replace(/\.[a-z]+$/,'').replace(/[^A-Za-z0-9._-]/g,'-')}
 function openForm(a=null,u=null){
   editing=a?a.name:null;$('ftitle').textContent=a?`Edit ${a.name}`:'Add an app';$('fmsg').textContent='';
@@ -524,7 +524,7 @@ refresh();setInterval(()=>{if(!formDlg.open)refresh()},3000);
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "apps"
+    server_version = "proxy-hub"
 
     def log_message(self, fmt, *args):
         pass
@@ -564,8 +564,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         # Another site's page can't add a custom header without asking first, and the Host
         # check stops DNS rebinding, so only this page can change anything.
-        if not self._host_ok() or self.headers.get("X-Apps") != "1":
-            return self._send(403, {"error": "refused: requests must come from the apps page"})
+        if not self._host_ok() or self.headers.get("X-Proxy-Hub") != "1":
+            return self._send(403, {"error": "refused: requests must come from the proxy-hub page"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -615,7 +615,7 @@ def _is_apps_server(port):
 def serve(port, background):
     if port_open(port):
         if _is_apps_server(port):
-            print(f"apps is already serving on http://localhost:{port}/")
+            print(f"proxy-hub is already serving on http://localhost:{port}/")
             return 0
         raise AppsError(f"port {port} is in use by something else. Pick another with --port")
     if background:
@@ -629,14 +629,14 @@ def serve(port, background):
             time.sleep(0.1)
         if not port_open(port):
             raise AppsError(f"the server didn't start. See {os.path.join(state_dir(), 'server.log')}")
-        print(f"apps is serving on http://localhost:{port}/ in the background")
+        print(f"proxy-hub is serving on http://localhost:{port}/ in the background")
         return 0
     ThreadingHTTPServer.allow_reuse_address = True
     try:
         httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     except OSError as e:
         raise AppsError(f"can't listen on port {port}: {e.strerror}")
-    print(f"apps is serving on http://localhost:{port}/ (and http://{short_hostname()}.home:{port}/ "
+    print(f"proxy-hub is serving on http://localhost:{port}/ (and http://{short_hostname()}.home:{port}/ "
           f"once that name points at 127.0.0.1). Ctrl-C stops it.", flush=True)
     try:
         httpd.serve_forever()
@@ -648,7 +648,7 @@ def serve(port, background):
 # ---------------------------------------------------------------- command line
 
 HELP = f"""\
-Usage: apps COMMAND [options]
+Usage: proxy-hub COMMAND [options]
 
 Keep a list of the web apps on this host, and serve a page that lists them, so you
 can open, register, start and stop them from a browser. Use it with proxy-browser
@@ -657,14 +657,14 @@ from your laptop: 'proxy-browser HOST' starts the page on HOST and opens it.
 Commands:
   ls                     list registered apps (up, starting or down) and the ports
                          that are listening but not registered.
-  add NAME PORT [opts]   register an app. See 'apps add --help'.
-  edit NAME [opts]       change a registered app. See 'apps edit --help'.
+  add NAME PORT [opts]   register an app. See 'proxy-hub add --help'.
+  edit NAME [opts]       change a registered app. See 'proxy-hub edit --help'.
   rm NAME                remove an app from the list. It doesn't stop it.
   start NAME             start an app with its command, in the background with nohup.
-  stop NAME              stop an app that apps started, with everything it started.
-  terminate PORT         end whatever of yours is listening on PORT, even if apps
+  stop NAME              stop an app that proxy-hub started, with everything it started.
+  terminate PORT         end whatever of yours is listening on PORT, even if proxy-hub
                          didn't start it.
-  serve [opts]           serve the page. See 'apps serve --help'.
+  serve [opts]           serve the page. See 'proxy-hub serve --help'.
   url [--port PORT]      print the page's address: http://HOST.home:PORT/ when that name
                          points at this host, else http://localhost:PORT/. proxy-browser
                          uses it.
@@ -673,25 +673,25 @@ Options:
   -h, --help             show this help. Each command has its own --help too.
 
 What it changes:
-  - The list:            ~/.config/apps/apps.json ($XDG_CONFIG_HOME/apps).
-  - Started apps:        ~/.local/state/apps/NAME.pid and NAME.log ($XDG_STATE_HOME/apps).
-    An app keeps running after the page or your shell closes, until 'apps stop'.
+  - The list:            ~/.config/proxy-hub/apps.json ($XDG_CONFIG_HOME/proxy-hub).
+  - Started apps:        ~/.local/state/proxy-hub/NAME.pid and NAME.log ($XDG_STATE_HOME/proxy-hub).
+    An app keeps running after the page or your shell closes, until 'proxy-hub stop'.
   - The page listens on 127.0.0.1 only, port {DEFAULT_PORT}, so you reach it through
     proxy-browser's ssh proxy. To use http://HOST.home:{DEFAULT_PORT}/ rather than
     localhost, add this line to /etc/hosts here (needs sudo):
       127.0.0.1 {short_hostname()}.home
 
 Examples:
-  apps add docs 3000 -d "project docs" -c "npm run dev" -C ~/src/docs
-  apps start docs
-  apps ls
-  apps serve --background
+  proxy-hub add docs 3000 -d "project docs" -c "npm run dev" -C ~/src/docs
+  proxy-hub start docs
+  proxy-hub ls
+  proxy-hub serve --background
 """
 
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        sys.stderr.write(f"apps: {message}. Run 'apps --help' for usage.\n")
+        sys.stderr.write(f"proxy-hub: {message}. Run 'proxy-hub --help' for usage.\n")
         sys.exit(2)
 
 
@@ -700,16 +700,16 @@ def sub(subs, name, usage, epilog, **kw):
 
 
 def build_parser():
-    p = Parser(prog="apps", add_help=False)
+    p = Parser(prog="proxy-hub", add_help=False)
     p.add_argument("-h", "--help", action="store_true")
     subs = p.add_subparsers(dest="cmd", parser_class=Parser)
-    sub(subs, "ls", "apps ls", "Examples:\n  apps ls", description="List registered apps and unregistered listening ports.")
+    sub(subs, "ls", "proxy-hub ls", "Examples:\n  proxy-hub ls", description="List registered apps and unregistered listening ports.")
     for name in ("add", "edit"):
-        ex = ('Examples:\n  apps add docs 3000 -d "project docs" -c "npm run dev" -C ~/git/docs\n'
-              '  apps add grafana 3001 -d dashboards        (no command: can\'t be started from apps)'
+        ex = ('Examples:\n  proxy-hub add docs 3000 -d "project docs" -c "npm run dev" -C ~/git/docs\n'
+              '  proxy-hub add grafana 3001 -d dashboards        (no command: can\'t be started from proxy-hub)'
               if name == "add" else
-              'Examples:\n  apps edit docs -p 3002\n  apps edit docs -c ""        (remove the command)')
-        s = sub(subs, name, f"apps {name} NAME {'PORT ' if name == 'add' else ''}[options]", ex,
+              'Examples:\n  proxy-hub edit docs -p 3002\n  proxy-hub edit docs -c ""        (remove the command)')
+        s = sub(subs, name, f"proxy-hub {name} NAME {'PORT ' if name == 'add' else ''}[options]", ex,
                 description="Register an app." if name == "add" else "Change a registered app. Only the options you give change.")
         s.add_argument("name", help=f"name for the app, e.g. docs or \"My Docs\" (quote names with spaces). "
                        f"Up to {MAX_NAME} characters, no '/'.")
@@ -720,30 +720,30 @@ def build_parser():
             s.add_argument("-p", "--port", help="change its port.")
         s.add_argument("-d", "--description", help="one line shown on the page. Default: none.")
         s.add_argument("-c", "--command", help="shell command that starts it, so the page can Launch it. "
-                       "Default: none, and it can't be started from apps.")
+                       "Default: none, and it can't be started from proxy-hub.")
         s.add_argument("-C", "--cwd", help="directory the command runs in. Default: your home directory.")
     for name, what in (("rm", "Remove an app from the list. It doesn't stop it."),
                        ("start", "Start an app with its command, in the background with nohup. Output goes to "
-                                 "~/.local/state/apps/NAME.log."),
-                       ("stop", "Stop an app that apps started, and everything it started. "
+                                 "~/.local/state/proxy-hub/NAME.log."),
+                       ("stop", "Stop an app that proxy-hub started, and everything it started. "
                                 "Apps you started yourself aren't touched.")):
-        s = sub(subs, name, f"apps {name} NAME", f"Examples:\n  apps {name} docs", description=what)
-        s.add_argument("name", help="the app's name, as in 'apps ls'.")
-    s = sub(subs, "terminate", "apps terminate PORT",
-            "Examples:\n  apps terminate 8080",
+        s = sub(subs, name, f"proxy-hub {name} NAME", f"Examples:\n  proxy-hub {name} docs", description=what)
+        s.add_argument("name", help="the app's name, as in 'proxy-hub ls'.")
+    s = sub(subs, "terminate", "proxy-hub terminate PORT",
+            "Examples:\n  proxy-hub terminate 8080",
             description="End the process of yours that is listening on PORT: TERM, then KILL after 5 seconds. "
-                        "Unlike stop, it works on processes apps didn't start, and it doesn't ask first.")
-    s.add_argument("port", type=int, help="the port the process listens on, as in 'apps ls'.")
-    s = sub(subs, "serve", "apps serve [--port PORT] [--background]",
-            "Examples:\n  apps serve                 run in this terminal; Ctrl-C stops it\n"
-            "  apps serve --background    start it if it isn't already running, and return",
-            description="Serve the apps page on 127.0.0.1.")
+                        "Unlike stop, it works on processes proxy-hub didn't start, and it doesn't ask first.")
+    s.add_argument("port", type=int, help="the port the process listens on, as in 'proxy-hub ls'.")
+    s = sub(subs, "serve", "proxy-hub serve [--port PORT] [--background]",
+            "Examples:\n  proxy-hub serve                 run in this terminal; Ctrl-C stops it\n"
+            "  proxy-hub serve --background    start it if it isn't already running, and return",
+            description="Serve the proxy-hub page on 127.0.0.1.")
     s.add_argument("--port", type=int, default=DEFAULT_PORT,
                    help=f"port for the page. Default: {DEFAULT_PORT}. Change it if something else uses it.")
     s.add_argument("--background", action="store_true",
                    help="start the server with nohup and return; does nothing if it's already running. "
-                        "Its output goes to ~/.local/state/apps/server.log.")
-    s = sub(subs, "url", "apps url [--port PORT]", "Examples:\n  apps url",
+                        "Its output goes to ~/.local/state/proxy-hub/server.log.")
+    s = sub(subs, "url", "proxy-hub url [--port PORT]", "Examples:\n  proxy-hub url",
             description="Print the page's address, as proxy-browser should open it.")
     s.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"the page's port. Default: {DEFAULT_PORT}.")
     return p
@@ -762,7 +762,7 @@ def page_url(port):
 def print_ls():
     st = status()
     if not st["apps"]:
-        print("No apps registered. Add one with 'apps add NAME PORT'.")
+        print("No apps registered. Add one with 'proxy-hub add NAME PORT'.")
     w = max([len(a["name"]) for a in st["apps"]] + [4])
     for a in st["apps"]:
         mark = {"up": "●", "starting": "◐", "down": "○"}[a["state"]]
@@ -803,7 +803,7 @@ def main(argv):
     elif args.cmd in ("start", "stop"):
         app = find_app(load_registry(), args.name)
         if app is None:
-            raise AppsError(f"no app called {args.name}. 'apps ls' lists them")
+            raise AppsError(f"no app called {args.name}. 'proxy-hub ls' lists them")
         if args.cmd == "start":
             pid = start_app(app)
             print(f"Started {args.name} (pid {pid}). Its output goes to {log_path(args.name)}.")
@@ -824,7 +824,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
     except AppsError as e:
-        sys.stderr.write(f"apps: {e}. Run 'apps --help' for usage.\n")
+        sys.stderr.write(f"proxy-hub: {e}. Run 'proxy-hub --help' for usage.\n")
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)

@@ -1,5 +1,8 @@
 # `apps` launcher Implementation Plan
 
+> The command was later renamed `proxy-hub` (see the design doc). This plan keeps the
+> original name.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A `apps` command on each host that keeps a registry of web apps and serves a page to open, register, launch and stop them; `proxy-browser HOST` opens it.

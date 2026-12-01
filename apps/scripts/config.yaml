@@ -19,8 +19,8 @@ files:
   - src: proxy-browser
     dest: ~/.local/bin/proxy-browser
     mode: '0755'
-  - src: apps
-    dest: ~/.local/bin/apps
+  - src: proxy-hub
+    dest: ~/.local/bin/proxy-hub
     mode: '0755'
   - src: bootstrap-hosts
     dest: ~/.local/bin/bootstrap-hosts

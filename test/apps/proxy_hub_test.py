@@ -1,4 +1,4 @@
-"""Unit and integration tests for apps/scripts/files/apps. Run via test-apps.sh."""
+"""Unit and integration tests for apps/scripts/files/proxy-hub. Run via test-proxy-hub.sh."""
 import importlib.machinery
 import importlib.util
 import json
@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCRIPT = os.path.join(ROOT, "apps", "scripts", "files", "apps")
+SCRIPT = os.path.join(ROOT, "apps", "scripts", "files", "proxy-hub")
 
 loader = importlib.machinery.SourceFileLoader("apps_mod", SCRIPT)
 spec = importlib.util.spec_from_loader("apps_mod", loader)
@@ -39,7 +39,7 @@ def wait_for(pred, timeout=5.0):
 
 class TempHome(unittest.TestCase):
     def setUp(self):
-        self.home = tempfile.mkdtemp(prefix="apps-test-")
+        self.home = tempfile.mkdtemp(prefix="proxy-hub-test-")
         self.env_backup = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")}
         os.environ["HOME"] = self.home
         os.environ.pop("XDG_CONFIG_HOME", None)
@@ -99,7 +99,7 @@ class RegistryTests(TempHome):
         a = apps.add_app([], "web", 3000, description="d", command="c", cwd="~/x")
         apps.save_registry(a)
         self.assertEqual(apps.load_registry(), a)
-        self.assertTrue(os.path.exists(os.path.join(self.home, ".config", "apps", "apps.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".config", "proxy-hub", "apps.json")))
 
     def test_missing_registry_is_empty(self):
         self.assertEqual(apps.load_registry(), [])
@@ -332,7 +332,7 @@ class ServerTests(TempHome):
         status, _ = self.request("/api/terminate", {"port": 1, "pid": 1})
         self.assertEqual(status, 403)
         status, body = self.request("/api/terminate", {"port": free_port(), "pid": os.getpid()},
-                                    headers={"X-Apps": "1"})
+                                    headers={"X-Proxy-Hub": "1"})
         self.assertEqual(status, 400, body)
 
     def test_cancel_button_closes_dialog(self):
@@ -351,7 +351,7 @@ class ServerTests(TempHome):
 
     def test_post_bad_host_403(self):
         status, _ = self.request("/api/apps", {"name": "web", "port": 3000},
-                                 headers={"X-Apps": "1"}, host=f"evil.example:{self.port}")
+                                 headers={"X-Proxy-Hub": "1"}, host=f"evil.example:{self.port}")
         self.assertEqual(status, 403)
 
     def test_get_bad_host_403(self):
@@ -360,12 +360,12 @@ class ServerTests(TempHome):
 
     def test_add_via_api_then_status(self):
         status, body = self.request("/api/apps", {"name": "web", "port": 3998, "description": "d"},
-                                    headers={"X-Apps": "1"})
+                                    headers={"X-Proxy-Hub": "1"})
         self.assertEqual(status, 200, body)
         status, body = self.request("/api/status")
         names = [a["name"] for a in json.loads(body)["apps"]]
         self.assertEqual(names, ["web"])
-        status, body = self.request("/api/apps", {"name": "web", "port": 3997}, headers={"X-Apps": "1"})
+        status, body = self.request("/api/apps", {"name": "web", "port": 3997}, headers={"X-Proxy-Hub": "1"})
         self.assertEqual(status, 400)
         self.assertIn("error", json.loads(body))
 
