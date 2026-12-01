@@ -186,6 +186,25 @@ class LaunchTests(TempHome):
         self.assertTrue(wait_for(lambda: self.state("bad") == "down", 3))
         self.assertIn("nonexistent-cmd-xyz", apps.read_log("bad"))
 
+    def test_unregistered_lists_own_listener_but_not_ephemeral(self):
+        lo, hi = apps.ephemeral_range()
+        fixed = 47950 if not lo <= 47950 <= hi else 7950
+        server = subprocess.Popen([sys.executable, "-m", "http.server", str(fixed), "--bind", "127.0.0.1"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(wait_for(lambda: apps.port_open(fixed)))
+            st = apps.status()
+            if not st["ss_available"]:
+                self.skipTest("ss not available")
+            ports = [u["port"] for u in st["unregistered"]]
+            self.assertIn(fixed, ports)
+            self.assertTrue(all(not lo <= p <= hi for p in ports))
+            row = next(u for u in st["unregistered"] if u["port"] == fixed)
+            self.assertIn("http.server", row["cmd"])
+        finally:
+            server.terminate()
+            server.wait()
+
     def test_stop_unmanaged_refused(self):
         self.register("web", free_port(), "")
         with self.assertRaises(apps.AppsError):
@@ -224,6 +243,21 @@ class CliTests(TempHome):
         self.assertIn("--help", r.stderr)
         self.assertEqual(self.cli("rm", "web").returncode, 0)
         self.assertNotIn("web", self.cli("ls").stdout)
+
+
+class UrlTests(TempHome):
+    def test_url_falls_back_to_localhost(self):
+        orig = apps.short_hostname
+        apps.short_hostname = lambda: "no-such-host-xyz"
+        try:
+            self.assertEqual(apps.page_url(7000), "http://localhost:7000/")
+        finally:
+            apps.short_hostname = orig
+
+    def test_url_cli(self):
+        r = self.cli("url", "--port", "7123")
+        self.assertEqual(r.returncode, 0)
+        self.assertRegex(r.stdout.strip(), r"^http://[a-z0-9.-]+:7123/$")
 
 
 class ServerTests(TempHome):

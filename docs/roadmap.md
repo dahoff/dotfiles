@@ -27,6 +27,13 @@ Ideas and loose ends. Nothing here is scheduled.
 - **Extra files for an existing app from a hosts-repo layer.** For example, `profiles/work/apps/scripts/config.yaml` adding entries to `scripts`' `files:` list. Today a layer can only replace files the app already lists; a new tool or script set goes in the hosts repo's own `apps/` under its own name instead (`work-scripts`). Worth doing if small per-profile additions to `bash`, `git` and the like become common.
 - **Trailing comments in `files:`.** `load_config` in `lib/installer.sh` doesn't strip them, so `dest: ~/x   # note` deploys to a file with the comment in its name. The README warns about it; remove that warning once this is fixed.
 
+## apps launcher page
+
+- **A name per app (option B in the design).** Caddy on each host giving `NAME.HOST.home`, so links survive port changes and apps stop sharing cookies (cookies aren't separated by port). The registry already has what it needs.
+- **Hide a listener for good.** A Hide button for unregistered ports you'll never register. Today only the kernel's random port range is hidden.
+- **Start apps after a reboot.** Nothing restarts launched apps or the page itself; `proxy-browser` starts the page on demand.
+- **Bare `http://HOST.home/`.** Needs port 80: either `net.ipv4.ip_unprivileged_port_start=80` or Caddy in front.
+
 ## Releases
 
 - **Tag the first release.** `dotfiles versions` lists nothing until a tag exists.

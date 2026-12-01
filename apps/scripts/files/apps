@@ -324,6 +324,17 @@ def listeners():
     return out
 
 
+def ephemeral_range():
+    """Ports the kernel hands out at random. A listener there changes port each run, so
+    it isn't worth offering to register (claude, editors and the like use them)."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            lo, hi = map(int, f.read().split())
+        return lo, hi
+    except (OSError, ValueError):
+        return 49152, 65535  # the IANA range, which macOS uses
+
+
 def _pgid(pid):
     try:
         return os.getpgid(pid)
@@ -347,7 +358,9 @@ def status():
                          log=os.path.exists(log_path(a["name"]))))
     registered = {a["port"] for a in apps}
     me = os.getpid()
-    unregistered = [e for e in found or [] if e["port"] not in registered and e["pid"] != me]
+    lo, hi = ephemeral_range()
+    unregistered = [e for e in found or [] if e["port"] not in registered and e["pid"] != me
+                    and not lo <= e["port"] <= hi]
     return {"host": short_hostname(), "apps": rows, "unregistered": unregistered,
             "ss_available": found is not None}
 
@@ -592,6 +605,9 @@ Commands:
   start NAME             start an app with its command, in the background with nohup.
   stop NAME              stop an app that apps started, with everything it started.
   serve [opts]           serve the page. See 'apps serve --help'.
+  url [--port PORT]      print the page's address: http://HOST.home:PORT/ when that name
+                         points at this host, else http://localhost:PORT/. proxy-browser
+                         uses it.
 
 Options:
   -h, --help             show this help. Each command has its own --help too.
@@ -661,7 +677,20 @@ def build_parser():
     s.add_argument("--background", action="store_true",
                    help="start the server with nohup and return; does nothing if it's already running. "
                         "Its output goes to ~/.local/state/apps/server.log.")
+    s = sub(subs, "url", "apps url [--port PORT]", "Examples:\n  apps url",
+            description="Print the page's address, as proxy-browser should open it.")
+    s.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"the page's port. Default: {DEFAULT_PORT}.")
     return p
+
+
+def page_url(port):
+    name = f"{short_hostname()}.home"
+    try:
+        loopback = all(ip.startswith("127.") or ip == "::1"
+                       for *_, (ip, *_) in socket.getaddrinfo(name, port, proto=socket.IPPROTO_TCP))
+    except OSError:
+        loopback = False
+    return f"http://{name if loopback else 'localhost'}:{port}/"
 
 
 def print_ls():
@@ -717,6 +746,8 @@ def main(argv):
             print(f"Stopped {args.name}.")
     elif args.cmd == "serve":
         return serve(args.port, args.background)
+    elif args.cmd == "url":
+        print(page_url(args.port))
     return 0
 
 
