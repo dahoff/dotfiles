@@ -61,6 +61,8 @@ esac
 # --- PATH ---
 [[ -d "$HOME/.local/bin" ]] && PATH="$HOME/.local/bin:$PATH"
 [[ -d "$HOME/bin" ]] && PATH="$HOME/bin:$PATH"
+# cc-history CLI from the history Claude Code plugin
+[[ -d "$HOME/.claude/history/bin" && ":$PATH:" != *":$HOME/.claude/history/bin:"* ]] && PATH="$HOME/.claude/history/bin:$PATH"
 
 # --- Exports ---
 export EDITOR="${EDITOR:-vim}"
