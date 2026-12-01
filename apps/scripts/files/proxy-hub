@@ -383,6 +383,13 @@ def ephemeral_range():
         return 49152, 65535  # the IANA range, which macOS uses
 
 
+def _is_hub_server(cmd):
+    """Whether a command line is a proxy-hub page server: this process or another one."""
+    parts = cmd.split()
+    me = os.path.basename(os.path.abspath(__file__))
+    return "serve" in parts and any(os.path.basename(p) == me for p in parts[:2])
+
+
 def _pgid(pid):
     try:
         return os.getpgid(pid)
@@ -408,6 +415,7 @@ def status():
     me = os.getpid()
     lo, hi = ephemeral_range()
     unregistered = [e for e in found or [] if e["port"] not in registered and e["pid"] != me
+                    and not _is_hub_server(e["cmd"])
                     and not lo <= e["port"] <= hi]
     return {"host": short_hostname(), "apps": rows, "unregistered": unregistered,
             "ss_available": found is not None}

@@ -28,6 +28,21 @@ def free_port():
         return s.getsockname()[1]
 
 
+def free_fixed_port():
+    """A free port outside the kernel's random range, which status() hides."""
+    lo, hi = apps.ephemeral_range()
+    for port in range(20000, 30000):
+        if lo <= port <= hi:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError("no free port")
+
+
 def wait_for(pred, timeout=5.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -338,6 +353,18 @@ class ServerTests(TempHome):
     def test_cancel_button_closes_dialog(self):
         _, body = self.request("/")
         self.assertNotIn('onclick="form.close()"', body)
+
+    def test_own_server_not_listed_as_unregistered(self):
+        self.proc.terminate()
+        self.proc.wait()
+        self.port = free_fixed_port()
+        self.proc = subprocess.Popen([sys.executable, SCRIPT, "serve", "--port", str(self.port)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertTrue(wait_for(lambda: apps.port_open(self.port)))
+        st = apps.status()  # this process isn't the server, like 'proxy-hub ls'
+        if not st["ss_available"]:
+            self.skipTest("ss not available")
+        self.assertNotIn(self.port, [u["port"] for u in st["unregistered"]])
 
     def test_page_served(self):
         status, body = self.request("/")
