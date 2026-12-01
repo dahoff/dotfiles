@@ -622,8 +622,8 @@ What it changes:
       127.0.0.1 {short_hostname()}.home
 
 Examples:
-  apps add review 4779 -d "claude-review" -c "claude-review serve" -C ~/git/dotfiles
-  apps start review
+  apps add docs 3000 -d "project docs" -c "npm run dev" -C ~/src/docs
+  apps start docs
   apps ls
   apps serve --background
 """

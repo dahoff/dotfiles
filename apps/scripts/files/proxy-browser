@@ -49,11 +49,11 @@ Environment:
                    different one. Chrome-family browsers only.
 
 Examples:
-  proxy-browser koi http://localhost:4779/   open claude-review running on koi
-  proxy-browser koi                          open koi's apps page
-  proxy-browser --no-apps koi                open the koi window, then paste URLs
-  proxy-browser -p 1081 otherhost            a second host, on its own port
-  proxy-browser --stop koi                   stop koi's background proxy
+  proxy-browser devbox http://localhost:3000/   open the app on devbox's port 3000
+  proxy-browser devbox                          open devbox's apps page
+  proxy-browser --no-apps devbox                open the devbox window, then paste URLs
+  proxy-browser -p 1081 otherhost               a second host, on its own port
+  proxy-browser --stop devbox                   stop devbox's background proxy
 EOF_USAGE
 }
 die() { echo "proxy-browser: $*" >&2; exit 1; }
