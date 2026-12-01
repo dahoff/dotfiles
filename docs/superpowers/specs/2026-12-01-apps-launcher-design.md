@@ -172,7 +172,7 @@ examples, what it changes).
 proxy-hub ls                         registered apps, up/down, and unregistered ports
 proxy-hub add NAME PORT [-d DESC] [-c CMD] [-C DIR]
 proxy-hub rm NAME
-proxy-hub start NAME | apps stop NAME
+proxy-hub start NAME | proxy-hub stop NAME
 proxy-hub serve [--port N] [--background]
 ```
 
