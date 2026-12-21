@@ -6,6 +6,7 @@ set -euo pipefail
 usage() {
     cat <<'EOF_USAGE'
 Usage: proxy-browser [options] HOST [URL]
+       proxy-browser --set-default BROWSER
 
 Open a browser window whose traffic all goes through an ssh SOCKS proxy to HOST, so
 http://localhost:PORT URLs printed on HOST open unchanged: localhost is HOST's localhost.
@@ -23,8 +24,15 @@ Options:
   -p, --port PORT  local port for the SOCKS proxy. Default: HOST's DynamicForward in
                    ssh config, else 1080. Give each host its own port when you use
                    more than one host at a time, e.g. 1081 for a second one.
-  --stop           stop the background proxy that proxy-browser started for HOST (on
-                   the same port), instead of opening a browser.
+  -b, --browser BROWSER
+                   browser to open: chrome, edge, chromium, brave, firefox, or the
+                   path of one. Default: $PROXY_BROWSER, else the one saved with
+                   --set-default, else the first one installed, trying Chrome first.
+  --set-default BROWSER
+                   save BROWSER as the default for every host, and exit. Set it once;
+                   use --browser to override it for one run. 'auto' forgets it.
+  --stop           stop the background proxy and watcher that proxy-browser started
+                   for HOST (on the same port), instead of opening a browser.
   --no-hub         don't start or open the proxy-hub page: open a new tab instead,
                    when no URL is given.
   -n, --dry-run    print the commands it would run, and change nothing.
@@ -32,38 +40,51 @@ Options:
 
 What it changes:
   - If nothing is listening on the port, it starts a background ssh to HOST
-    (ssh -fN -D 127.0.0.1:PORT HOST). It keeps running after the browser closes,
-    until --stop, or until the connection drops (it checks every 30s, e.g. after
-    the laptop sleeps); run proxy-browser again to start a new one.
-  - It opens Chrome, Edge or Chromium with a profile of its own for HOST, created on
-    first use, so your normal browser and your own localhost are untouched:
+    (ssh -fN -D 127.0.0.1:PORT HOST).
+  - It leaves a small watcher running in the background, which reconnects when the
+    connection drops: within about 15 seconds of the network coming back after the
+    laptop sleeps, or 35 if it drops while awake. Then reload the page. ssh and the
+    watcher keep running after the browser closes, until --stop or a reboot. The
+    watcher can't answer prompts: if HOST asks for a password or code each time, run
+    proxy-browser again to reconnect. ssh's last error is in
+    ${XDG_STATE_HOME:-~/.local/state}/proxy-browser/HOST-PORT.log
+  - It opens the browser with a profile of its own for HOST, created on first use, so
+    your normal browser and your own localhost are untouched:
       Linux:    ${XDG_DATA_HOME:-~/.local/share}/proxy-browser/HOST
+                (~/snap/NAME/common/proxy-browser/HOST if the browser is a snap)
       macOS:    ~/Library/Application Support/proxy-browser/HOST
-      WSL:      %LOCALAPPDATA%\proxy-browser\HOST, with Windows Chrome or Edge
-    Delete that folder to reset the profile.
+      WSL:      %LOCALAPPDATA%\proxy-browser\HOST, with a Windows browser
+    That is Chrome's; the others add their name, e.g. HOST-firefox. Delete the folder
+    to reset the profile. In Firefox's, it writes the proxy settings to user.js.
+  - --set-default writes ${XDG_CONFIG_HOME:-~/.config}/proxy-browser/browser
   - With no URL, it runs 'proxy-hub serve --background' on HOST over ssh, which
     starts the proxy-hub page there (on 127.0.0.1:7000) and leaves it running.
 
 Environment:
-  PROXY_BROWSER    path to the browser to run, when it isn't found or you want a
-                   different one. Chrome-family browsers only.
+  PROXY_BROWSER    browser to use, as for --browser. Overrides the saved default.
 
 Examples:
   proxy-browser devbox http://localhost:3000/   open the app on devbox's port 3000
   proxy-browser devbox                          open devbox's proxy-hub page
   proxy-browser --no-hub devbox                 open the devbox window, then paste URLs
   proxy-browser -p 1081 otherhost               a second host, on its own port
-  proxy-browser --stop devbox                   stop devbox's background proxy
+  proxy-browser --set-default firefox           use Firefox from now on
+  proxy-browser -b chrome devbox                use Chrome this time
+  proxy-browser --stop devbox                   stop devbox's proxy and watcher
 EOF_USAGE
 }
 die() { echo "proxy-browser: $*" >&2; exit 1; }
 bad_usage() { die "$* Run 'proxy-browser --help' for usage."; }
 
-port="" stop=0 dry=0 host="" url="" use_hub=1
+port="" stop=0 dry=0 host="" url="" use_hub=1 browser="" new_default="" watch=0
 while (($#)); do
     case "$1" in
         -p|--port) [[ $# -ge 2 ]] || bad_usage "$1 needs a port number."; port="$2"; shift 2 ;;
+        -b|--browser) [[ -n "${2:-}" ]] || bad_usage "$1 needs a browser, e.g. firefox."; browser="$2"; shift 2 ;;
+        --set-default) [[ -n "${2:-}" ]] || bad_usage "$1 needs a browser, e.g. firefox."; new_default="$2"; shift 2 ;;
         --stop) stop=1; shift ;;
+        # Internal: how the script starts its own watcher, as --watch PORT HOST
+        --watch) [[ $# -eq 3 ]] || bad_usage "unknown option: $1."; watch=1 port="$2" host="$3"; shift 3 ;;
         --no-hub) use_hub=0; shift ;;
         -n|--dry-run) dry=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -72,6 +93,123 @@ while (($#)); do
            else bad_usage "too many arguments: expected HOST and at most one URL."; fi; shift ;;
     esac
 done
+
+run() {
+    if ((dry)); then printf '%q ' "$@"; echo; else "$@"; fi
+}
+
+# --- Browsers ---
+
+browsers="chrome edge chromium brave firefox"
+default_file="${XDG_CONFIG_HOME:-$HOME/.config}/proxy-browser/browser"
+is_wsl() { [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qsi microsoft /proc/version; }
+
+# Print the path of the browser called $1, if it's installed. On WSL, Windows browsers
+# come first; a Linux one (e.g. under WSLg) is the fallback.
+find_browser() {
+    local win="" mac="" cmds="" c
+    case "$1" in
+        chrome)   win="Google/Chrome/Application/chrome.exe" mac="Google Chrome"
+                  cmds="google-chrome google-chrome-stable" ;;
+        edge)     win="Microsoft/Edge/Application/msedge.exe" mac="Microsoft Edge"
+                  cmds="microsoft-edge microsoft-edge-stable" ;;
+        chromium) mac="Chromium" cmds="chromium chromium-browser" ;;
+        brave)    win="BraveSoftware/Brave-Browser/Application/brave.exe" mac="Brave Browser"
+                  cmds="brave-browser brave" ;;
+        firefox)  win="Mozilla Firefox/firefox.exe" mac="Firefox" cmds="firefox" ;;
+        */*)      [[ -f "$1" && -x "$1" ]] && echo "$1"; return ;;
+        *)        cmds="$1" ;;
+    esac
+    if [[ -n "$win" ]] && is_wsl; then
+        for c in "/mnt/c/Program Files/$win" "/mnt/c/Program Files (x86)/$win"; do
+            [[ -x "$c" ]] && { echo "$c"; return; }
+        done
+    fi
+    if [[ -n "$mac" && "$(uname -s)" == Darwin ]]; then
+        c="/Applications/$mac.app/Contents/MacOS/$mac"
+        [[ "$mac" == Firefox ]] && c="/Applications/Firefox.app/Contents/MacOS/firefox"
+        [[ -x "$c" ]] && { echo "$c"; return; }
+    fi
+    for c in $cmds; do command -v "$c" && return; done
+    return 1
+}
+
+no_browser() {
+    local b found=""
+    for b in $browsers; do find_browser "$b" >/dev/null && found+=" $b"; done
+    die "$1 Installed:${found:- none of $browsers}. See 'proxy-browser --help'."
+}
+
+if [[ -n "$new_default" ]]; then
+    [[ -z "$host" ]] || bad_usage "--set-default takes no HOST; use --browser to choose for one run."
+    if [[ "$new_default" == auto ]]; then
+        run rm -f "$default_file"
+        ((dry)) || echo "Default browser forgotten: proxy-browser uses the first one installed."
+        exit 0
+    fi
+    [[ "$new_default" == */* && "$new_default" != /* ]] && new_default="$PWD/$new_default"
+    find_browser "$new_default" >/dev/null || no_browser "browser not found: $new_default."
+    if ((dry)); then echo "write '$new_default' to $default_file"; exit 0; fi
+    mkdir -p "$(dirname "$default_file")"
+    printf '%s\n' "$new_default" > "$default_file"
+    echo "Default browser set to $new_default. It applies the next time you run proxy-browser."
+    exit 0
+fi
+
+# Set exe, kind (its name) and profile (its directory for this host)
+pick_browser() {
+    local from="" b root
+    if [[ -n "$browser" ]]; then from="--browser"
+    elif [[ -n "${PROXY_BROWSER:-}" ]]; then browser="$PROXY_BROWSER" from="PROXY_BROWSER"
+    elif [[ -s "$default_file" ]]; then browser=$(head -n 1 "$default_file") from="--set-default"
+    fi
+    if [[ -n "$browser" ]]; then
+        exe=$(find_browser "$browser") || no_browser "browser not found: $browser (from $from)."
+    else
+        for b in $browsers; do exe=$(find_browser "$b") && break; done
+        [[ -n "$exe" ]] || no_browser "no browser found."
+    fi
+
+    kind=$(basename "$exe" .exe | tr '[:upper:] ' '[:lower:]-')
+    for b in $browsers; do [[ "$kind" == *"$b"* ]] && kind="$b"; done
+    profile="$host"
+    [[ "$kind" == chrome ]] || profile="$host-$kind"
+
+    if [[ "$exe" == *.exe ]]; then
+        # A Windows browser needs a Windows path for its profile
+        root=$(cd /mnt/c 2>/dev/null && cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r') || true
+        [[ -n "$root" ]] || die "could not read %LOCALAPPDATA% from Windows, needed for the browser profile. Choose a Linux browser with --browser instead (see --help)."
+        profile="$root\\proxy-browser\\$profile"
+    elif [[ "$(uname -s)" == Darwin ]]; then
+        profile="$HOME/Library/Application Support/proxy-browser/$profile"
+    elif [[ "$(readlink -f "$exe")" == */snap ]] || head -c 4096 "$exe" | grep -aq /snap/bin/; then
+        # Snaps can't read hidden folders in $HOME, such as ~/.local
+        profile="$HOME/snap/$kind/common/proxy-browser/$profile"
+    else
+        profile="${XDG_DATA_HOME:-$HOME/.local/share}/proxy-browser/$profile"
+    fi
+}
+
+# Firefox has no proxy flags: it reads them from user.js in the profile when it starts
+write_firefox_profile() {
+    local dir="$profile"
+    [[ "$exe" == *.exe ]] && dir=$(wslpath -u "$profile")
+    mkdir -p "$dir"
+    cat > "$dir/user.js" <<EOF_PREFS
+// Written by proxy-browser each time it runs
+user_pref("network.proxy.type", 1);
+user_pref("network.proxy.socks", "127.0.0.1");
+user_pref("network.proxy.socks_port", $port);
+user_pref("network.proxy.socks_version", 5);
+user_pref("network.proxy.socks_remote_dns", true);
+user_pref("network.proxy.socks5_remote_dns", true);
+user_pref("network.proxy.no_proxies_on", "");
+user_pref("network.proxy.allow_hijacking_localhost", true);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+EOF_PREFS
+}
+
 [[ -n "$host" ]] || { usage >&2; exit 2; }
 
 # Port: --port, else the host's DynamicForward ("1080" or "[addr]:1080"), else 1080
@@ -79,38 +217,80 @@ config_port=$(ssh -G "$host" 2>/dev/null </dev/null | awk '$1 == "dynamicforward
 port="${port:-${config_port:-1080}}"
 [[ "$port" =~ ^[0-9]+$ ]] || bad_usage "not a port number: $port."
 
-run() {
-    if ((dry)); then printf '%q ' "$@"; echo; else "$@"; fi
-}
-
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
-# The exact command line of the proxy, so --stop only kills the one this script started.
 # The host's own forwards in ssh config come along too: if an open session already holds
 # them they fail with a warning, which is why there's no ExitOnForwardFailure.
-proxy_cmd=(ssh -fN -o ServerAliveInterval=30 -o ServerAliveCountMax=3)
-[[ "$port" == "$config_port" ]] || proxy_cmd+=(-D "127.0.0.1:$port")
-proxy_cmd+=("$host")
+# A dead connection is noticed after one unanswered keepalive, 15 to 30 seconds.
+proxy_cmd=(ssh -fN -o ServerAliveInterval=15 -o ServerAliveCountMax=1)
+forward=()
+[[ "$port" == "$config_port" ]] || forward=(-D "127.0.0.1:$port")
+target=(${forward[@]+"${forward[@]}"} "$host")
+
+# Whole command lines (for pkill -x) of what this script starts for this host and port,
+# so --stop leaves your own ssh sessions alone
+proxy_pattern="(.*/)?ssh -fN (-o [^ ]+ )*${target[*]}"
+watch_pattern=".*proxy-browser --watch $port $host"
+
+# Start the proxy, with any extra ssh options given, and wait until it's listening
+start_proxy() {
+    "${proxy_cmd[@]}" "$@" "${target[@]}" || return 1
+    for _ in 1 2 3 4 5 6 7 8 9 10; do listening "$port" && return; sleep 0.3; done
+    pkill -f -x "$proxy_pattern" || true
+    return 2
+}
+
+# The watcher: reconnect whenever nothing is listening on the port. If one of your own
+# ssh sessions holds the port, this takes over when that session ends.
+if ((watch)); then
+    log="${XDG_STATE_HOME:-$HOME/.local/state}/proxy-browser/$host-$port.log"
+    mkdir -p "$(dirname "$log")"
+    delay=5
+    while true; do
+        if listening "$port" || start_proxy -o BatchMode=yes -o ConnectTimeout=10 2> "$log"; then
+            delay=5
+        elif grep -qiE 'permission denied|authentication fail|host key verification' "$log"; then
+            delay=300   # it needs you; retrying fast could get this address blocked
+        else
+            delay=$((delay < 10 ? 10 : 15))   # offline, most likely
+        fi
+        before=$SECONDS
+        sleep "$delay"
+        # If far more time went by than that, the laptop slept. The connection is most
+        # likely dead, and ssh would take up to 30s to notice, so replace it now.
+        if ((SECONDS - before > delay + 20)); then pkill -f -x "$proxy_pattern" || true; fi
+    done
+fi
 
 if ((stop)); then
-    if ((dry)); then run pkill -f -x "${proxy_cmd[*]}"; exit 0; fi
-    if pkill -f -x "${proxy_cmd[*]}"; then echo "Stopped the proxy to $host on port $port."
+    if ((dry)); then run pkill -f -x "$watch_pattern"; run pkill -f -x "$proxy_pattern"; exit 0; fi
+    stopped=0
+    # The watcher first, or it would start the proxy again
+    pkill -f -x "$watch_pattern" && stopped=1
+    pkill -f -x "$proxy_pattern" && stopped=1
+    if ((stopped)); then echo "Stopped the proxy to $host on port $port."
     else echo "No proxy to $host on port $port was started by proxy-browser."; fi
     exit 0
 fi
+
+exe="" kind="" profile=""
+pick_browser
 
 if listening "$port"; then
     echo "Using the SOCKS proxy already on localhost:$port."
 else
     echo "Starting a SOCKS proxy to $host on localhost:$port..."
-    run "${proxy_cmd[@]}" || die "could not start ssh to $host. Check that 'ssh $host' logs in."
-    if ((!dry)); then
-        for _ in 1 2 3 4 5 6 7 8 9 10; do listening "$port" && break; sleep 0.3; done
-        if ! listening "$port"; then
-            pkill -f -x "${proxy_cmd[*]}" || true
-            die "the proxy didn't come up on port $port. Check that 'ssh $host' works, or try another port with --port."
-        fi
+    if ((dry)); then run "${proxy_cmd[@]}" "${target[@]}"
+    else
+        rc=0; start_proxy || rc=$?
+        ((rc != 1)) || die "could not start ssh to $host. Check that 'ssh $host' logs in."
+        ((rc == 0)) || die "the proxy didn't come up on port $port. Check that 'ssh $host' works, or try another port with --port."
     fi
+fi
+if ((dry)); then run "$0" --watch "$port" "$host"
+elif ! pgrep -f -x "$watch_pattern" >/dev/null; then
+    nohup "$BASH" "$0" --watch "$port" "$host" </dev/null >/dev/null 2>&1 &
+    disown
 fi
 
 # With no URL, open HOST's proxy-hub page: start it there, and ask it for its address
@@ -127,49 +307,18 @@ if [[ -z "$url" ]] && ((use_hub)); then
     fi
 fi
 
-# Pick a browser and a profile directory for this host
-is_wsl() { [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qsi microsoft /proc/version; }
-profile="" exe="${PROXY_BROWSER:-}"
-# On WSL, prefer Windows Chrome or Edge; a Linux browser (e.g. under WSLg) is the fallback
-if is_wsl && [[ -z "$exe" ]]; then
-    for c in "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe" \
-             "/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe" \
-             "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" \
-             "/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe"; do
-        [[ -x "$c" ]] && { exe="$c"; break; }
-    done
-fi
-if [[ "$exe" == *.exe ]]; then
-    # A Windows browser needs a Windows path for its profile
-    appdata=$(cd /mnt/c 2>/dev/null && cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r') || true
-    [[ -n "$appdata" ]] || die "could not read %LOCALAPPDATA% from Windows, needed for the browser profile. Set PROXY_BROWSER to a Linux browser instead (see --help)."
-    profile="$appdata\\proxy-browser\\$host"
-elif [[ "$(uname -s)" == Darwin ]]; then
-    if [[ -z "$exe" ]]; then
-        for c in "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-                 "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
-                 "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
-            [[ -x "$c" ]] && { exe="$c"; break; }
-        done
-    fi
-    profile="$HOME/Library/Application Support/proxy-browser/$host"
+if [[ "$kind" == firefox ]]; then
+    args=(--profile "$profile")
+    ((dry)) || write_firefox_profile
 else
-    if [[ -z "$exe" ]]; then
-        for c in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge; do
-            command -v "$c" >/dev/null && { exe=$(command -v "$c"); break; }
-        done
-    fi
-    profile="${XDG_DATA_HOME:-$HOME/.local/share}/proxy-browser/$host"
+    # <-loopback> makes the browser proxy localhost too, which it never does by default.
+    # socks5:// has the proxy resolve names, so localhost means HOST's localhost.
+    args=(--user-data-dir="$profile" --proxy-server="socks5://127.0.0.1:$port"
+          --proxy-bypass-list="<-loopback>" --no-first-run --no-default-browser-check)
 fi
-[[ -n "$exe" ]] || die "no Chrome, Edge or Chromium found. Set PROXY_BROWSER to a browser's path (see --help)."
-
-# <-loopback> makes the browser proxy localhost too, which it never does by default.
-# socks5:// has the proxy resolve names, so localhost means HOST's localhost.
-args=(--user-data-dir="$profile" --proxy-server="socks5://127.0.0.1:$port"
-      --proxy-bypass-list="<-loopback>" --no-first-run --no-default-browser-check)
 [[ -n "$url" ]] && args+=("$url")
 
-echo "Opening the $host browser: localhost URLs reach $host."
+echo "Opening $kind for $host: localhost URLs reach $host."
 if ((dry)); then
     run "$exe" "${args[@]}"
 else

@@ -170,7 +170,7 @@ out=$(pb -p 47811 koi http://localhost:4779/)
 if grep -q -- '^ssh -fN .*-D 127.0.0.1:47811 koi' <<< "$out" \
     && grep -q -- '--proxy-server=socks5://127.0.0.1:47811' <<< "$out" \
     && grep -q -- '--proxy-bypass-list=\\<-loopback\\>' <<< "$out" \
-    && grep -q -- 'proxy-browser/koi .*http://localhost:4779/' <<< "$out"; then
+    && grep -q -- 'proxy-browser/koi-true .*http://localhost:4779/' <<< "$out"; then
     pass "Proxy started on the port, localhost not bypassed, per-host profile"
 else
     fail "Unexpected proxy-browser output: $out"
@@ -258,16 +258,158 @@ info "Test 20: proxy-browser opens the proxy-hub page by default"
 out=$(pb -p 47813 koi)
 no_hub=$(pb -p 47813 --no-hub koi)
 if grep -q '^ssh -o ConnectTimeout=10 koi .*proxy-hub\\ serve\\ --background' <<< "$out" \
-    && grep -q -- 'proxy-browser/koi .*http://localhost:7000/' <<< "$out" \
+    && grep -q -- 'proxy-browser/koi-true .*http://localhost:7000/' <<< "$out" \
     && ! grep -q 'proxy-hub\\ serve' <<< "$no_hub" && ! grep -q 'localhost:7000' <<< "$no_hub"; then
     pass "Starts proxy-hub on the host and opens its page; --no-hub doesn't"
 else
     fail "Unexpected proxy-browser proxy-hub output: $out // $no_hub"
 fi
 
+# proxy-browser finds these stub browsers by name, before any that are installed
+for b in google-chrome firefox brave-browser; do
+    printf '#!/usr/bin/env bash\necho "$@" > "%s/%s.args"\n' "$TEST_STATE" "$b" > "$stub_bin/$b"
+    chmod +x "$stub_bin/$b"
+done
+pbn() { PATH="$stub_bin:$PATH" files/proxy-browser "$@" 2>&1; }
+
+# Test 21: --browser picks the browser, each with a profile of its own
+info "Test 21: proxy-browser --browser picks the browser"
+chrome=$(pbn -n --no-hub -p 47814 --browser chrome koi)
+brave=$(pbn -n --no-hub -p 47814 -b brave koi)
+if grep -q "^$stub_bin/google-chrome .*proxy-browser/koi " <<< "$chrome" \
+    && grep -q "^$stub_bin/brave-browser .*proxy-browser/koi-brave .*--proxy-server=" <<< "$brave"; then
+    pass "Runs the named browser with its own profile"
+else
+    fail "Unexpected browser: $chrome // $brave"
+fi
+
+# Test 22: an unknown browser is an error that lists the installed ones
+info "Test 22: proxy-browser rejects an unknown browser"
+if ! out=$(pbn -n --no-hub -p 47814 -b netscape koi) && grep -q 'netscape' <<< "$out" \
+    && grep -q 'Installed: .*chrome.*firefox' <<< "$out"; then
+    pass "Error lists the installed browsers"
+else
+    fail "Unexpected output: $out"
+fi
+
+# Test 23: the saved default is used, below PROXY_BROWSER and --browser
+info "Test 23: proxy-browser --set-default saves the browser"
+pbn --set-default brave >/dev/null
+saved=$(pbn -n --no-hub -p 47814 koi)
+env_wins=$(PROXY_BROWSER=chrome pbn -n --no-hub -p 47814 koi)
+flag_wins=$(PROXY_BROWSER=chrome pbn -n --no-hub -p 47814 -b firefox koi)
+rejected=0; pbn --set-default netscape >/dev/null || rejected=1
+still=$(pbn -n --no-hub -p 47814 koi)
+pbn --set-default auto >/dev/null
+auto=$(pbn -n --no-hub -p 47814 koi)
+if grep -q "^$stub_bin/brave-browser " <<< "$saved" && grep -q "^$stub_bin/google-chrome " <<< "$env_wins" \
+    && grep -q "^$stub_bin/firefox " <<< "$flag_wins" && ((rejected)) \
+    && grep -q "^$stub_bin/brave-browser " <<< "$still" && grep -q "^$stub_bin/google-chrome " <<< "$auto"; then
+    pass "Default is saved, overridden, validated and cleared"
+else
+    fail "Unexpected default: $saved // $env_wins // $flag_wins // $rejected // $still // $auto"
+fi
+
+# From here ssh is a stub that really listens on the proxy port. While $TEST_STATE/deny
+# exists it refuses to log in. Each start is a line in ssh.log.
+cat > "$stub_bin/ssh" <<'EOF_STUB'
+#!/usr/bin/env python3
+import os, re, socket, sys, time
+args = " ".join(sys.argv[1:])
+if "-fN" not in sys.argv:
+    sys.exit(0)
+state = os.environ["TEST_STATE"]
+with open(state + "/ssh.log", "a") as log:
+    log.write(args + "\n")
+if os.path.exists(state + "/deny"):
+    sys.exit("koi: Permission denied (publickey).")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(re.search(r"-D 127\.0\.0\.1:(\d+)", args).group(1))))
+s.listen(50)
+if os.fork():
+    os._exit(0)
+null = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(null, fd)
+while True:
+    s.accept()[0].close()
+EOF_STUB
+export TEST_STATE
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+wait_for() { local n; for ((n = 0; n < 60; n++)); do "$@" && return 0; sleep 0.25; done; return 1; }
+trap 'for p in 47815 47816; do pbn --stop -p $p koi >/dev/null || true; done' EXIT
+
+# For test 28, which needs 30s: pause a second watcher now, as a sleeping laptop would,
+# and resume it while the other tests run
+pbn --no-hub -p 47816 -b chrome koi >/dev/null
+sleep 1
+slept_ssh=$(pgrep -f 'stub-bin/ssh -fN .*47816 koi')
+slept_watcher=$(pgrep -f 'proxy-browser --watch 47816 koi')
+kill -STOP "$slept_watcher"
+(sleep 30; kill -CONT "$slept_watcher") &
+resumed=$!
+
+# Test 24: Firefox gets its proxy settings from its profile
+info "Test 24: proxy-browser sets up a Firefox profile"
+pbn --no-hub -p 47815 -b firefox koi http://localhost:4779/ >/dev/null
+wait_for test -s "$TEST_STATE/firefox.args" || fail "Firefox wasn't started"
+ff_profile=$(sed -n 's/^--profile \(.*\) http:.*/\1/p' "$TEST_STATE/firefox.args")
+if [[ "$ff_profile" == *proxy-browser/koi-firefox ]] \
+    && grep -q '"network.proxy.socks_port", 47815' "$ff_profile/user.js" \
+    && grep -q '"network.proxy.allow_hijacking_localhost", true' "$ff_profile/user.js"; then
+    pass "Profile sends localhost through the proxy"
+else
+    fail "Unexpected Firefox profile: $(cat "$TEST_STATE/firefox.args")"
+fi
+
+# Test 25: a dropped connection comes back by itself
+info "Test 25: proxy-browser restarts a proxy that dropped"
+pbn --no-hub -p 47815 -b chrome koi >/dev/null   # a second run must not add a second watcher
+watchers=$(pgrep -f 'proxy-browser --watch 47815 koi' | wc -l)
+pkill -f 'stub-bin/ssh -fN .*47815 koi'
+wait_for eval '! port_open 47815' || fail "The stub proxy didn't stop"
+if wait_for port_open 47815 && [[ "$watchers" -eq 1 ]] \
+    && tail -1 "$TEST_STATE/ssh.log" | grep -q 'BatchMode=yes'; then
+    pass "One watcher, and it reconnected without prompting"
+else
+    fail "Proxy didn't come back (watchers: $watchers): $(cat "$TEST_STATE/ssh.log")"
+fi
+
+# Test 26: a refused login is not retried over and over
+info "Test 26: proxy-browser backs off when the login is refused"
+touch "$TEST_STATE/deny"; : > "$TEST_STATE/ssh.log"
+pkill -f 'stub-bin/ssh -fN .*47815 koi'
+wait_for test -s "$TEST_STATE/ssh.log" || fail "The watcher didn't try to reconnect"
+sleep 12
+tries=$(wc -l < "$TEST_STATE/ssh.log")
+rm "$TEST_STATE/deny"
+if [[ "$tries" -eq 1 ]]; then pass "One try, then a long wait"
+else fail "Tried $tries times in 12s"; fi
+
+# Test 27: --stop ends the watcher and the proxy, for good
+info "Test 27: proxy-browser --stop ends the watcher too"
+pbn --no-hub -p 47815 -b chrome koi >/dev/null
+port_open 47815 || fail "Rerunning didn't reconnect"
+pbn --stop -p 47815 koi >/dev/null
+sleep 6
+if ! port_open 47815 && ! pgrep -f 'proxy-browser --watch 47815 koi' >/dev/null; then
+    pass "Nothing left running"
+else
+    fail "Still running after --stop"
+fi
+
+# Test 28: after a sleep the connection is replaced at once, without waiting for ssh to
+# notice that it's dead
+info "Test 28: proxy-browser reconnects when the laptop wakes"
+wait "$resumed"
+new_ssh() { local p; p=$(pgrep -f 'stub-bin/ssh -fN .*47816 koi') && [[ "$p" != "$slept_ssh" ]] && port_open 47816; }
+if wait_for new_ssh; then pass "New connection after waking"
+else fail "Still on the old connection after waking"; fi
+
 cleanup_test
 
 echo
 echo "======================================"
-echo -e "${GREEN}All 20 scripts module tests passed!${NC}"
+echo -e "${GREEN}All 28 scripts module tests passed!${NC}"
 echo "======================================"
