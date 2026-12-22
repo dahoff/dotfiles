@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-proxy-tab.sh - End-to-end tests of 'proxy-browser --tab', with Docker containers as
+# test-proxy-tab.sh - End-to-end tests of proxy-browser's default mode, with Docker containers as
 # the hosts, so that their ports are apart from this machine's. Skipped without Docker.
 
 set -euo pipefail
@@ -13,7 +13,7 @@ fail() { echo -e "\033[0;31m✗\033[0m $1"; exit 1; }
 info() { echo -e "\033[0;34mℹ\033[0m $1"; }
 
 echo "======================================"
-echo "proxy-browser --tab tests (Docker)"
+echo "proxy-browser tab tests (Docker)"
 echo "======================================"
 echo
 
@@ -32,7 +32,7 @@ if [[ -z "$part" ]]; then
     bash "$0" ports || rc=1
     wait $outages || rc=1
     cat "$out"; rm -f "$out"
-    ((rc)) || { echo; echo "All proxy-browser --tab tests passed!"; }
+    ((rc)) || { echo; echo "All proxy-browser tab tests passed!"; }
     exit $rc
 fi
 if [[ "$part" == ports ]]; then h1=pbt1 h2=pbt2 P=23 Q=24; else h1=pbt3 h2=pbt4 P=25 Q=26; fi
@@ -107,7 +107,7 @@ page_says_busy() { [[ "$(laptop_state)" == *", [$1])]" ]]; }
 master_pid() { pgrep -f "ssh .*-fN -M .*$1\.sock.* $1\$" || true; }
 
 info "A host without proxy-hub is a clear error, and leaves nothing running"
-if ! out=$(pb --tab $h1 2>&1) && grep -q "proxy-hub" <<< "$out" && ! grep -q Traceback <<< "$out" \
+if ! out=$(pb $h1 2>&1) && grep -q "proxy-hub" <<< "$out" && ! grep -q Traceback <<< "$out" \
     && [[ -z "$(master_pid $h1)" ]] && [[ ! -e "$T/browser.args" ]]; then
     pass "$(tail -1 <<< "$out")"
 else fail "Unexpected: $out"; fi
@@ -115,7 +115,7 @@ install_hub $c1; install_hub $c2
 
 info "Registered apps are forwarded; other listening ports aren't"
 box $c1 "proxy-hub add web ${P}000 && proxy-hub add six ${P}001 && proxy-hub add later ${P}005" >/dev/null
-out=$(pb --tab $h1 2>&1) || fail "$out"
+out=$(pb $h1 2>&1) || fail "$out"
 try_for 5 test -s "$T/browser.args" || fail "No browser: $out"
 url=$(cat "$T/browser.args")
 [[ "$url" =~ ^http://localhost:([0-9]+)/$ ]] || fail "Expected only a localhost URL, got: $url"
@@ -170,7 +170,7 @@ try_for 5 eval '[[ "$(get ${P}003)" == local ]]' || fail "The local app didn't s
 page_api "$hub" /api/forward "{\"port\": ${P}003}" >/dev/null
 try_for 8 page_says_busy ${P}003 || fail "The page doesn't know: $(laptop_state)"
 [[ "$(get ${P}003)" == local ]] || fail "The local app was hidden"
-if out=$(pb --tab $h1 http://localhost:${P}003/ 2>&1); then fail "Opened the wrong app: $out"; fi
+if out=$(pb $h1 http://localhost:${P}003/ 2>&1); then fail "Opened the wrong app: $out"; fi
 grep -q "${P}003.*in use" <<< "$out" || fail "Unclear error: $out"
 kill $local_app; wait $local_app 2>/dev/null || true
 try_for 12 serves ${P}003 $c1 || fail "Not forwarded once the port was free"
@@ -179,7 +179,7 @@ pass "Left alone, reported on the page and in the terminal, forwarded once it's 
 
 info "Opening a URL whose port isn't registered"
 rm "$T/browser.args"
-out=$(pb --tab $h1 http://localhost:${P}002/some/page 2>&1) || fail "$out"
+out=$(pb $h1 http://localhost:${P}002/some/page 2>&1) || fail "$out"
 try_for 5 test -s "$T/browser.args" || fail "No browser"
 [[ "$(cat "$T/browser.args")" == http://localhost:${P}002/some/page ]] || fail "Wrong URL: $(cat "$T/browser.args")"
 serves ${P}002 $c1 || fail "${P}002 isn't forwarded"
@@ -192,7 +192,7 @@ try_for 8 serves ${P}002 $c1 || fail "${P}002 isn't forwarded"
 
 info "A second host at the same time"
 box $c2 "proxy-hub add two ${Q}000 && proxy-hub add clash ${P}000" >/dev/null
-out=$(pb --tab $h2 2>&1) || fail "$out"
+out=$(pb $h2 2>&1) || fail "$out"
 hub2=$(sed -n 's/^hub=//p' "$HOME/.local/state/proxy-browser/$h2.tab")
 [[ "$hub2" != "$hub" ]] && grep -q "<title>$h2 hub" <<< "$(get "$hub2")" || fail "No page for $h2 (on '$hub2')"
 page_api "$hub2" /api/forward "{\"port\": ${Q}001}" | grep -q ok || fail "$h2's buttons don't work on port $hub2"
@@ -237,7 +237,7 @@ pass "Reconnected, and started the page again"
 info "An older page server is replaced after an update"
 docker exec $c1 sh -c 'echo "# newer" >> /home/testuser/.local/bin/proxy-hub'
 before=$(curl -s "http://localhost:$hub/api/status" | grep -o '"build": "[^"]*"')
-pb --tab $h1 >/dev/null 2>&1 || fail "Failed after an update"
+pb $h1 >/dev/null 2>&1 || fail "Failed after an update"
 after=$(curl -s "http://localhost:$hub/api/status" | grep -o '"build": "[^"]*"')
 [[ -n "$after" && "$before" != "$after" ]] || fail "Still the old server: $before, $after"
 pass "The page runs the installed version"
@@ -251,7 +251,7 @@ sleep 12
 tries=$(grep -c -- '-fN -M' "$T/ssh.log")
 [[ "$tries" -eq 1 ]] || fail "Tried $tries times in 12s"
 docker exec $c2 mv /home/testuser/.ssh/off /home/testuser/.ssh/authorized_keys
-pb --tab $h2 >/dev/null 2>&1 || fail "Rerunning didn't reconnect"
+pb $h2 >/dev/null 2>&1 || fail "Rerunning didn't reconnect"
 serves ${Q}000 $c2 || fail "Rerunning didn't restore the forwards"
 pass "Backs off, and rerunning reconnects at once"
 
@@ -269,13 +269,13 @@ try_for 5 eval '[[ -z "$(box $c1 "ls ~/.local/state/proxy-hub/clients")" ]]' || 
 pb --stop $h1 | grep -q "No proxy" || fail "A second --stop should find nothing"
 pass "Everything for that host is gone, and the other host takes over the clashing port"
 
-info "--set-mode"
-pb --set-mode tab >/dev/null
-tab=$(pb -n $h1) window=$(pb -n --window $h1)
-pb --set-mode window >/dev/null
-back=$(pb -n $h1)
-if grep -q -- '--watch-tab' <<< "$tab" && ! grep -q -- '--proxy-server' <<< "$tab" \
-    && grep -q -- '--proxy-server' <<< "$window" && grep -q -- '--proxy-server' <<< "$back" \
-    && ! pb --set-mode sideways 2>/dev/null && ! pb --tab -p 1081 $h1 2>/dev/null; then
-    pass "Saved, overridden for one run, and bad values refused"
-else fail "Unexpected: $tab // $window // $back"; fi
+info "Options and URLs"
+tab=$(pb -n $h1 localhost:${P}002) window=$(pb -n --fwd-all $h1)
+if grep -q "google-chrome http://localhost:${P}002" <<< "$tab" && ! grep -q -- '--proxy-server' <<< "$tab" \
+    && grep -q -- '--proxy-server' <<< "$window"; then
+    pass "Tabs are the default, --fwd-all overrides it, and http:// is optional"
+else fail "Unexpected: $tab // $window"; fi
+for bad in "-p 1081 $h1" "--no-hub $h1" "$h1 http://intranet/" "$h1 http://localhost/"; do
+    if out=$(pb -n $bad 2>&1) || ! grep -q -- '--fwd-all' <<< "$out"; then fail "'$bad' should point at --fwd-all: $out"; fi
+done
+pass "What only a window can do is an error that says so"

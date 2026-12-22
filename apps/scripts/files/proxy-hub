@@ -447,7 +447,7 @@ def status():
 
 # ---------------------------------------------------------------- forwarding to laptops
 #
-# 'proxy-browser --tab' on a laptop runs 'proxy-hub ports --follow' here over ssh. It
+# proxy-browser on a laptop runs 'proxy-hub ports --follow' here over ssh. It
 # reads the ports to forward from its output, and writes back which ones it has. Each
 # connected laptop has a file, clients/NAME.json, for the page to show.
 
@@ -611,7 +611,7 @@ async function api(path,body){
   if(!r.ok)throw new Error(j.error||r.statusText);return j}
 function link(port){return `http://localhost:${port}/`}
 async function act(path,body){$('msg').textContent='';try{await api(path,body)}catch(e){$('msg').textContent=e.message}refresh()}
-// While a laptop is connected with 'proxy-browser --tab', only forwarded ports open there
+// While a laptop is connected with proxy-browser (without --fwd-all), only forwarded ports open there
 function openLink(port,cls=''){
   const ls=data.laptops,on=ls.find(l=>l.forwarded.includes(port)),busy=ls.find(l=>l.busy.includes(port));
   if(!ls.length||on)return el('a',{className:'btn '+cls,textContent:'Open',href:link(port),target:'_blank'});
@@ -825,7 +825,7 @@ Commands:
   terminate PORT         end whatever of yours is listening on PORT, even if proxy-hub
                          didn't start it.
   forward PORT           also forward a port that isn't registered to laptops running
-                         'proxy-browser --tab', as the page's Forward button does.
+                         proxy-browser, as the page's Forward button does.
                          Registered apps are always forwarded.
   unforward PORT         undo that.
   ports [opts]           print the ports to forward. See 'proxy-hub ports --help'.
@@ -901,7 +901,7 @@ def build_parser():
             description="End the process of yours that is listening on PORT: TERM, then KILL after 5 seconds. "
                         "Unlike stop, it works on processes proxy-hub didn't start, and it doesn't ask first.")
     s.add_argument("port", type=int, help="the port the process listens on, as in 'proxy-hub ls'.")
-    for name, what in (("forward", "Forward PORT to laptops running 'proxy-browser --tab', though it isn't a registered "
+    for name, what in (("forward", "Forward PORT to laptops running proxy-browser, though it isn't a registered "
                         "app. It stays forwarded, whatever listens on it, until 'proxy-hub unforward PORT'."),
                        ("unforward", "Stop forwarding PORT. Registered apps stay forwarded until you remove them.")):
         s = sub(subs, name, f"proxy-hub {name} PORT", f"Examples:\n  proxy-hub {name} 5173", description=what)
@@ -996,7 +996,7 @@ def main(argv):
         print(f"Terminated pid {pid}, which was listening on port {args.port}.")
     elif args.cmd == "forward":
         forward_port(args.port)
-        print(f"Port {args.port} is forwarded to laptops running 'proxy-browser --tab'.")
+        print(f"Port {args.port} is forwarded to laptops running proxy-browser.")
     elif args.cmd == "unforward":
         unforward_port(args.port)
         if int(args.port) in wanted_ports(DEFAULT_PORT):

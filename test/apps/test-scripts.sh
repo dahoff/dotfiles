@@ -162,7 +162,7 @@ mkdir -p "$stub_bin"
 printf '#!/usr/bin/env bash\n[[ "$1" == -G ]] && [[ -n "${FAKE_DF:-}" ]] && echo "dynamicforward $FAKE_DF"\nexit 0\n' \
     > "$stub_bin/ssh"
 chmod +x "$stub_bin/ssh"
-pb() { PATH="$stub_bin:$PATH" PROXY_BROWSER=/bin/true files/proxy-browser -n "$@" 2>&1; }
+pb() { PATH="$stub_bin:$PATH" PROXY_BROWSER=/bin/true files/proxy-browser -n -a "$@" 2>&1; }
 
 # Test 14: proxy-browser starts a proxy and proxies localhost through it
 info "Test 14: proxy-browser starts a SOCKS proxy and routes localhost through it"
@@ -274,8 +274,8 @@ pbn() { PATH="$stub_bin:$PATH" files/proxy-browser "$@" 2>&1; }
 
 # Test 21: --browser picks the browser, each with a profile of its own
 info "Test 21: proxy-browser --browser picks the browser"
-chrome=$(pbn -n --no-hub -p 47814 --browser chrome koi)
-brave=$(pbn -n --no-hub -p 47814 -b brave koi)
+chrome=$(pbn -n -a --no-hub -p 47814 --browser chrome koi)
+brave=$(pbn -n -a --no-hub -p 47814 -b brave koi)
 if grep -q "^$stub_bin/google-chrome .*proxy-browser/koi " <<< "$chrome" \
     && grep -q "^$stub_bin/brave-browser .*proxy-browser/koi-brave .*--proxy-server=" <<< "$brave"; then
     pass "Runs the named browser with its own profile"
@@ -285,7 +285,7 @@ fi
 
 # Test 22: an unknown browser is an error that lists the installed ones
 info "Test 22: proxy-browser rejects an unknown browser"
-if ! out=$(pbn -n --no-hub -p 47814 -b netscape koi) && grep -q 'netscape' <<< "$out" \
+if ! out=$(pbn -n -a --no-hub -p 47814 -b netscape koi) && grep -q 'netscape' <<< "$out" \
     && grep -q 'Installed: .*chrome.*firefox' <<< "$out"; then
     pass "Error lists the installed browsers"
 else
@@ -295,13 +295,13 @@ fi
 # Test 23: the saved default is used, below PROXY_BROWSER and --browser
 info "Test 23: proxy-browser --set-default saves the browser"
 pbn --set-default brave >/dev/null
-saved=$(pbn -n --no-hub -p 47814 koi)
-env_wins=$(PROXY_BROWSER=chrome pbn -n --no-hub -p 47814 koi)
-flag_wins=$(PROXY_BROWSER=chrome pbn -n --no-hub -p 47814 -b firefox koi)
+saved=$(pbn -n -a --no-hub -p 47814 koi)
+env_wins=$(PROXY_BROWSER=chrome pbn -n -a --no-hub -p 47814 koi)
+flag_wins=$(PROXY_BROWSER=chrome pbn -n -a --no-hub -p 47814 -b firefox koi)
 rejected=0; pbn --set-default netscape >/dev/null || rejected=1
-still=$(pbn -n --no-hub -p 47814 koi)
+still=$(pbn -n -a --no-hub -p 47814 koi)
 pbn --set-default auto >/dev/null
-auto=$(pbn -n --no-hub -p 47814 koi)
+auto=$(pbn -n -a --no-hub -p 47814 koi)
 if grep -q "^$stub_bin/brave-browser " <<< "$saved" && grep -q "^$stub_bin/google-chrome " <<< "$env_wins" \
     && grep -q "^$stub_bin/firefox " <<< "$flag_wins" && ((rejected)) \
     && grep -q "^$stub_bin/brave-browser " <<< "$still" && grep -q "^$stub_bin/google-chrome " <<< "$auto"; then
@@ -342,7 +342,7 @@ trap 'for p in 47815 47816; do pbn --stop -p $p koi >/dev/null || true; done' EX
 
 # For test 28, which needs 30s: pause a second watcher now, as a sleeping laptop would,
 # and resume it while the other tests run
-pbn --no-hub -p 47816 -b chrome koi >/dev/null
+pbn -a --no-hub -p 47816 -b chrome koi >/dev/null
 sleep 1
 slept_ssh=$(pgrep -f 'stub-bin/ssh -fN .*47816 koi')
 slept_watcher=$(pgrep -f 'proxy-browser --watch 47816 koi')
@@ -352,7 +352,7 @@ resumed=$!
 
 # Test 24: Firefox gets its proxy settings from its profile
 info "Test 24: proxy-browser sets up a Firefox profile"
-pbn --no-hub -p 47815 -b firefox koi http://localhost:4779/ >/dev/null
+pbn -a --no-hub -p 47815 -b firefox koi http://localhost:4779/ >/dev/null
 wait_for test -s "$TEST_STATE/firefox.args" || fail "Firefox wasn't started"
 ff_profile=$(sed -n 's/^--profile \(.*\) http:.*/\1/p' "$TEST_STATE/firefox.args")
 if [[ "$ff_profile" == *proxy-browser/koi-firefox ]] \
@@ -365,7 +365,7 @@ fi
 
 # Test 25: a dropped connection comes back by itself
 info "Test 25: proxy-browser restarts a proxy that dropped"
-pbn --no-hub -p 47815 -b chrome koi >/dev/null   # a second run must not add a second watcher
+pbn -a --no-hub -p 47815 -b chrome koi >/dev/null   # a second run must not add a second watcher
 watchers=$(pgrep -f 'proxy-browser --watch 47815 koi' | wc -l)
 pkill -f 'stub-bin/ssh -fN .*47815 koi'
 wait_for eval '! port_open 47815' || fail "The stub proxy didn't stop"
@@ -389,7 +389,7 @@ else fail "Tried $tries times in 12s"; fi
 
 # Test 27: --stop ends the watcher and the proxy, for good
 info "Test 27: proxy-browser --stop ends the watcher too"
-pbn --no-hub -p 47815 -b chrome koi >/dev/null
+pbn -a --no-hub -p 47815 -b chrome koi >/dev/null
 port_open 47815 || fail "Rerunning didn't reconnect"
 pbn --stop -p 47815 koi >/dev/null
 sleep 6

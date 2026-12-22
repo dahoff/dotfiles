@@ -412,7 +412,7 @@ class ServerTests(ServerCase):
 
 
 class ForwardTests(TempHome):
-    """Which ports a laptop running 'proxy-browser --tab' should forward."""
+    """Which ports a laptop running proxy-browser should forward."""
 
     def follow(self, client="laptop"):
         p = subprocess.Popen([sys.executable, SCRIPT, "ports", "--follow", "--client", client],
