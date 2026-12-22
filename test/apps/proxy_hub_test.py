@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -12,6 +13,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(ROOT, "apps", "scripts", "files", "proxy-hub")
@@ -372,6 +374,14 @@ class ServerTests(ServerCase):
         status, body = self.request("/")
         self.assertEqual(status, 200)
         self.assertIn("<html", body)
+
+    def test_icon_linked_from_page_and_served(self):
+        _, page = self.request("/")
+        link = re.search(r'<link rel="icon"[^>]*href="([^"]+)"', page)
+        self.assertIsNotNone(link, "the page links no icon")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{link.group(1)}", timeout=5) as r:
+            self.assertEqual(r.headers.get_content_type(), "image/svg+xml")
+            self.assertTrue(xml.etree.ElementTree.fromstring(r.read()).tag.endswith("svg"))
 
     def test_post_without_header_403(self):
         status, _ = self.request("/api/apps", {"name": "web", "port": 3000})
