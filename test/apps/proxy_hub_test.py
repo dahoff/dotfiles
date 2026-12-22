@@ -315,7 +315,7 @@ class UrlTests(TempHome):
         self.assertRegex(r.stdout.strip(), r"^http://[a-z0-9.-]+:7123/$")
 
 
-class ServerTests(TempHome):
+class ServerCase(TempHome):
     def setUp(self):
         super().setUp()
         self.port = free_port()
@@ -343,6 +343,8 @@ class ServerTests(TempHome):
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()
 
+
+class ServerTests(ServerCase):
     def test_terminate_via_api_needs_header(self):
         status, _ = self.request("/api/terminate", {"port": 1, "pid": 1})
         self.assertEqual(status, 403)
@@ -406,6 +408,131 @@ class ServerTests(TempHome):
             out = subprocess.run(["pgrep", "-f", f"serve --port {port}"], capture_output=True, text=True).stdout
             self.assertEqual(len(out.split()), 1, out)
         finally:
+            subprocess.run(["pkill", "-f", f"serve --port {port}"])
+
+
+class ForwardTests(TempHome):
+    """Which ports a laptop running 'proxy-browser --tab' should forward."""
+
+    def follow(self, client="laptop"):
+        p = subprocess.Popen([sys.executable, SCRIPT, "ports", "--follow", "--client", client],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (p.kill(), p.wait(), p.stdin.close(), p.stdout.close()))
+        return p
+
+    def test_ports_are_the_page_registered_and_asked_for(self):
+        apps.save_registry(apps.add_app([], "web", 3000))
+        apps.forward_port(5173)
+        self.assertEqual(apps.wanted_ports(7000), [7000, 3000, 5173])
+        apps.unforward_port(5173)
+        self.assertEqual(apps.wanted_ports(7000), [7000, 3000])
+
+    def test_listening_port_is_not_wanted_until_asked_for(self):
+        port = free_fixed_port()
+        with socket.create_server(("127.0.0.1", port)):
+            self.assertNotIn(port, apps.wanted_ports(7000))
+
+    def test_removing_an_app_stops_its_forward_even_if_asked_for_before(self):
+        apps.forward_port(3000)
+        apps.save_registry(apps.add_app([], "web", 3000))
+        apps.save_registry(apps.remove_app(apps.load_registry(), "web"))
+        self.assertEqual(apps.wanted_ports(7000), [7000])
+
+    def test_bad_ports_rejected(self):
+        for bad in ("x", 0, 70000, None):
+            with self.assertRaises(apps.AppsError):
+                apps.forward_port(bad)
+
+    def test_cli_forward_and_unforward(self):
+        self.assertEqual(self.cli("forward", "5173").returncode, 0)
+        self.assertEqual(self.cli("ports").stdout, "7000 5173\n")
+        self.assertEqual(self.cli("unforward", "5173").returncode, 0)
+        self.assertEqual(self.cli("ports").stdout, "7000\n")
+
+    def test_follow_prints_each_change(self):
+        p = self.follow()
+        self.assertEqual(p.stdout.readline(), "7000\n")
+        apps.forward_port(5173)
+        self.assertEqual(p.stdout.readline(), "7000 5173\n")
+        apps.save_registry(apps.add_app([], "web", 3000))
+        self.assertEqual(p.stdout.readline(), "7000 3000 5173\n")
+
+    def test_laptop_reports_reach_status_until_it_disconnects(self):
+        self.assertEqual(apps.status()["laptops"], [])
+        p = self.follow()
+        p.stdout.readline()
+        p.stdin.write("forwarded 7000 3000 busy 5173\n")
+        p.stdin.flush()
+        self.assertTrue(wait_for(lambda: [(c["forwarded"], c["busy"]) for c in apps.status()["laptops"]]
+                                 == [([7000, 3000], [5173])]))
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=5), 0)
+        self.assertEqual(apps.status()["laptops"], [])
+
+    def test_killed_follower_is_not_a_laptop(self):
+        p = self.follow()
+        p.stdout.readline()
+        p.kill()
+        p.wait()
+        self.assertEqual(apps.status()["laptops"], [])
+
+    def test_reconnecting_laptop_replaces_its_old_connection(self):
+        old, other = self.follow(), self.follow("other")
+        old.stdout.readline(), other.stdout.readline()
+        self.follow().stdout.readline()
+        old.wait(timeout=5)
+        self.assertIsNone(other.poll())
+        self.assertEqual(len(apps.status()["laptops"]), 2)
+
+    def cli_status(self):
+        """status() from another process: it leaves out ports this one listens on."""
+        code = ("import importlib.machinery as m, importlib.util as u, json, sys; l = m.SourceFileLoader('h', sys.argv[1]);"
+                "h = u.module_from_spec(u.spec_from_loader('h', l)); l.exec_module(h); print(json.dumps(h.status()))")
+        return json.loads(subprocess.run([sys.executable, "-c", code, SCRIPT], capture_output=True, text=True).stdout)
+
+    def test_status_shows_asked_for_ports(self):
+        port = free_fixed_port()
+        apps.forward_port(port)
+        rows = {u["port"]: u for u in apps.status()["unregistered"]}
+        self.assertEqual((rows[port]["forward"], rows[port]["pid"]), (True, None))  # nothing on it
+        with socket.create_server(("127.0.0.1", port)):
+            self.assertTrue({u["port"]: u for u in self.cli_status()["unregistered"]}[port]["pid"])
+
+
+class ForwardApiTests(ServerCase):
+    H = {"X-Proxy-Hub": "1"}
+
+    def test_forward_and_unforward_via_api(self):
+        self.assertEqual(self.request("/api/forward", {"port": 5173}, headers=self.H)[0], 200)
+        self.assertEqual(apps.wanted_ports(7000), [7000, 5173])
+        self.assertEqual(self.request("/api/unforward", {"port": 5173}, headers=self.H)[0], 200)
+        self.assertEqual(apps.wanted_ports(7000), [7000])
+
+    def test_forward_needs_the_page(self):
+        self.assertEqual(self.request("/api/forward", {"port": 5173})[0], 403)
+        self.assertEqual(self.request("/api/forward", {"port": "x"}, headers=self.H)[0], 400)
+        self.assertEqual(apps.wanted_ports(7000), [7000])
+
+    def test_answers_on_another_local_port(self):
+        """A laptop with 7000 taken forwards the page to 7001; other names stay refused."""
+        self.assertEqual(self.request("/api/status", host="localhost:7001")[0], 200)
+        self.assertEqual(self.request("/api/status", host="localhost.evil.example:7001")[0], 403)
+
+    def test_background_serve_replaces_an_older_version(self):
+        old = os.path.join(self.home, "proxy-hub")
+        with open(SCRIPT) as f, open(old, "w") as g:
+            g.write(f.read() + "\n# older\n")
+        port = free_port()
+        p = subprocess.Popen([sys.executable, old, "serve", "--port", str(port)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(wait_for(lambda: apps.port_open(port)))
+            r = self.cli("serve", "--background", "--port", str(port))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIsNotNone(p.wait(timeout=5))
+            self.assertTrue(apps.port_open(port))
+        finally:
+            p.kill()
             subprocess.run(["pkill", "-f", f"serve --port {port}"])
 
 

@@ -2,10 +2,12 @@
 # proxy-hub - Keep a list of this host's web apps, and serve a page to open, start and stop them.
 # See 'proxy-hub --help' for usage.
 import argparse
+import hashlib
 import html
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -19,6 +21,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DEFAULT_PORT = 7000
 MAX_NAME = 60
 FIELDS = ("name", "port", "description", "command", "cwd")
+
+# Identifies this version of the script, so a newer one can replace a page server that's
+# still running older code
+with open(os.path.abspath(__file__), "rb") as _f:
+    BUILD = hashlib.sha256(_f.read()).hexdigest()[:12]
 
 
 class AppsError(Exception):
@@ -75,13 +82,12 @@ def load_registry():
     return data
 
 
-def save_registry(apps):
-    path = registry_path()
+def _write_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".apps-", suffix=".json")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix=".json")
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(apps, f, indent=2)
+            json.dump(data, f, indent=2)
             f.write("\n")
         os.replace(tmp, path)
     except BaseException:
@@ -90,11 +96,30 @@ def save_registry(apps):
         raise
 
 
+def save_registry(apps):
+    _write_json(registry_path(), apps)
+    # A registered port is forwarded anyway. Forget that it was also asked for, or
+    # removing the app later would leave it forwarded.
+    extra, registered = load_forwards(), {a.get("port") for a in apps}
+    if registered & set(extra):
+        _write_json(forwards_path(), [p for p in extra if p not in registered])
+
+
 def find_app(apps, name):
     for a in apps:
         if a.get("name") == name:
             return a
     return None
+
+
+def _port(port):
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise AppsError(f"bad port {port!r}: it must be a number from 1 to 65535")
+    if not 1 <= port <= 65535:
+        raise AppsError(f"bad port {port}: it must be from 1 to 65535")
+    return port
 
 
 def _clean(name, port, description="", command="", cwd=""):
@@ -107,13 +132,7 @@ def _clean(name, port, description="", command="", cwd=""):
         raise AppsError(f"bad name {name!r}: it can't contain '/' or start with '.'")
     if not file_key(name):
         raise AppsError(f"bad name {name!r}: it needs at least one letter or digit")
-    try:
-        port = int(port)
-    except (TypeError, ValueError):
-        raise AppsError(f"bad port {port!r}: it must be a number from 1 to 65535")
-    if not 1 <= port <= 65535:
-        raise AppsError(f"bad port {port}: it must be from 1 to 65535")
-    app = {"name": name, "port": port, "description": str(description or "").strip()}
+    app = {"name": name, "port": _port(port), "description": str(description or "").strip()}
     if str(command or "").strip():
         app["command"] = str(command).strip()
     if str(cwd or "").strip():
@@ -417,8 +436,116 @@ def status():
     unregistered = [e for e in found or [] if e["port"] not in registered and e["pid"] != me
                     and not _is_hub_server(e["cmd"])
                     and not lo <= e["port"] <= hi]
+    extra = load_forwards()
+    shown = {e["port"] for e in unregistered}
+    unregistered += [by_port.get(p) or {"port": p, "pid": None, "cmd": ""}
+                     for p in extra if p not in shown and p not in registered]
+    unregistered = [dict(e, forward=e["port"] in extra) for e in unregistered]
     return {"host": short_hostname(), "apps": rows, "unregistered": unregistered,
-            "ss_available": found is not None}
+            "ss_available": found is not None, "laptops": laptops(), "build": BUILD}
+
+
+# ---------------------------------------------------------------- forwarding to laptops
+#
+# 'proxy-browser --tab' on a laptop runs 'proxy-hub ports --follow' here over ssh. It
+# reads the ports to forward from its output, and writes back which ones it has. Each
+# connected laptop has a file, clients/NAME.json, for the page to show.
+
+def forwards_path():
+    return os.path.join(state_dir(), "forwards.json")
+
+
+def clients_dir():
+    return os.path.join(state_dir(), "clients")
+
+
+def load_forwards():
+    """Ports that aren't registered but that someone asked to forward."""
+    try:
+        with open(forwards_path()) as f:
+            return [p for p in json.load(f) if isinstance(p, int)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def forward_port(port):
+    port, extra = _port(port), load_forwards()
+    if port not in extra and all(a["port"] != port for a in load_registry()):
+        _write_json(forwards_path(), sorted(extra + [port]))
+
+
+def unforward_port(port):
+    port, extra = _port(port), load_forwards()
+    if port in extra:
+        _write_json(forwards_path(), [p for p in extra if p != port])
+
+
+def wanted_ports(hub_port):
+    """Ports a laptop should forward: the page first, then the apps and asked-for ports."""
+    ports = {a["port"] for a in load_registry()} | set(load_forwards())
+    return [hub_port] + sorted(ports - {hub_port})
+
+
+def _read_client(path):
+    try:
+        with open(path) as f:
+            c = json.load(f)
+        return c if isinstance(c, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def laptops():
+    """Connected laptops: [{name, forwarded, busy}]."""
+    out = []
+    for f in sorted(os.listdir(clients_dir())) if os.path.isdir(clients_dir()) else []:
+        c = _read_client(os.path.join(clients_dir(), f)) if f.endswith(".json") and f[0] != "." else None
+        if c is None:
+            continue
+        stat = _proc_stat(c["pid"])
+        if stat and stat[0] != "Z" and stat[1] == c["start"]:
+            out.append({k: c[k] for k in ("name", "forwarded", "busy")})
+    return out
+
+
+def follow_ports(hub_port, client):
+    """Print the wanted ports now and at each change, until stdin closes (the laptop
+    disconnected) or the same laptop connects again."""
+    path = os.path.join(clients_dir(), (file_key(client) or "laptop") + ".json")
+    me = {"name": client, "pid": os.getpid(), "start": _proc_stat(os.getpid())[1], "forwarded": [], "busy": []}
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+    _write_json(path, me)
+    last, buf = None, b""
+    try:
+        while True:
+            current = _read_client(path)
+            if current is None or current["pid"] != me["pid"]:
+                return
+            try:
+                ports = wanted_ports(hub_port)
+            except AppsError:  # apps.json is broken: keep what's forwarded until it's fixed
+                ports = last or [hub_port]
+            if ports != last:
+                print(*ports, flush=True)
+                last = ports
+            if not select.select([0], [], [], 1.0)[0]:
+                continue
+            data = os.read(0, 4096)
+            if not data:
+                return
+            *lines, buf = (buf + data).split(b"\n")
+            for line in lines:
+                done, _, busy = line.decode(errors="replace").partition("busy")
+                me["forwarded"] = [int(w) for w in done.split() if w.isdigit()]
+                me["busy"] = [int(w) for w in busy.split() if w.isdigit()]
+                _write_json(path, me)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)  # or Python complains when it exits
+    finally:
+        current = _read_client(path)
+        if current and current["pid"] == me["pid"]:
+            os.unlink(path)
 
 
 # ---------------------------------------------------------------- web server
@@ -484,12 +611,19 @@ async function api(path,body){
   if(!r.ok)throw new Error(j.error||r.statusText);return j}
 function link(port){return `http://localhost:${port}/`}
 async function act(path,body){$('msg').textContent='';try{await api(path,body)}catch(e){$('msg').textContent=e.message}refresh()}
+// While a laptop is connected with 'proxy-browser --tab', only forwarded ports open there
+function openLink(port,cls=''){
+  const ls=data.laptops,on=ls.find(l=>l.forwarded.includes(port)),busy=ls.find(l=>l.busy.includes(port));
+  if(!ls.length||on)return el('a',{className:'btn '+cls,textContent:'Open',href:link(port),target:'_blank'});
+  if(busy)return el('span',{className:'desc',textContent:'Port in use on '+busy.name,title:`Something on ${busy.name} already uses port ${port}. It's forwarded once that stops.`});
+  return el('span',{className:'desc',textContent:'Forwarding…'})}
+const canOpen=port=>!data.laptops.length||data.laptops.some(l=>l.forwarded.includes(port));
 function render(){
   const t=$('apps');t.replaceChildren();
   if(!data.apps.length)t.append(el('tr',{},el('td',{className:'empty',textContent:'No apps registered yet. Use + Add, or Register one of the ports below.'})));
   for(const a of data.apps){
     const acts=el('td',{className:'acts'});
-    if(a.state==='up')acts.append(el('a',{className:'btn primary',textContent:'Open',href:link(a.port),target:'_blank'}));
+    if(a.state==='up')acts.append(openLink(a.port,'primary'));
     if(a.managed)acts.append(btn('Stop',()=>act('/api/stop',{name:a.name})));
     else if(a.holder)acts.append(terminate(a.holder,a.port));
     else if(a.state==='down'&&a.command)acts.append(btn('Launch',()=>act('/api/start',{name:a.name})));
@@ -498,7 +632,7 @@ function render(){
     let note=a.state==='starting'?'(starting)':a.description;
     if(a.holder)note=`held by pid ${a.holder.pid}: ${a.holder.cmd}`;
     else if(a.state==='down'&&!a.command&&!note)note='(no command)';
-    const name=a.state==='up'?el('a',{href:link(a.port),target:'_blank',textContent:a.name}):a.name;
+    const name=a.state==='up'&&canOpen(a.port)?el('a',{href:link(a.port),target:'_blank',textContent:a.name}):a.name;
     t.append(el('tr',{className:a.state,title:a.command||''},
       el('td',{style:'width:22px'},el('span',{className:'dot',title:a.state})),
       el('td',{className:'name'},name),el('td',{className:'port',textContent:':'+a.port}),
@@ -506,9 +640,15 @@ function render(){
   const o=$('other');o.replaceChildren();
   if(!data.ss_available)o.append(el('tr',{},el('td',{className:'empty',textContent:"Can't list ports: the ss command isn't available on this host."})));
   else if(!data.unregistered.length)o.append(el('tr',{},el('td',{className:'empty',textContent:'Nothing else is listening.'})));
-  for(const u of data.unregistered)o.append(el('tr',{},
-    el('td',{className:'port',style:'width:80px',textContent:':'+u.port}),el('td',{className:'cmd',textContent:u.cmd,title:u.cmd}),
-    el('td',{className:'acts'},el('a',{className:'btn',textContent:'Open',href:link(u.port),target:'_blank'}),btn('Register',()=>openForm(null,u)),terminate(u,u.port))))}
+  for(const u of data.unregistered){
+    const acts=el('td',{className:'acts'});
+    if(u.forward||!data.laptops.length){if(u.pid)acts.append(openLink(u.port))}
+    else acts.append(btn('Forward',()=>act('/api/forward',{port:u.port}),'primary'));
+    if(u.forward)acts.append(btn('Stop forwarding',()=>act('/api/unforward',{port:u.port})));
+    acts.append(btn('Register',()=>openForm(null,u)));
+    if(u.pid)acts.append(terminate(u,u.port));
+    o.append(el('tr',{},el('td',{className:'port',style:'width:80px',textContent:':'+u.port}),
+      el('td',{className:'cmd',textContent:u.cmd||'(nothing is listening)',title:u.cmd}),acts))}}
 function terminate(h,port){return btn('Terminate',()=>{
   if(confirm(`Terminate pid ${h.pid}, which is listening on port ${port}?\n\n${h.cmd}\n\nproxy-hub didn't start it, so this ends it without its own shutdown steps.`))
     act('/api/terminate',{port,pid:h.pid})})}
@@ -538,9 +678,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _host_ok(self):
+        # Any port on localhost, as a laptop may have forwarded the page to another one
         port = self.server.server_address[1]
-        allowed = {f"{short_hostname()}.home:{port}", f"localhost:{port}", f"127.0.0.1:{port}"}
-        return (self.headers.get("Host") or "").lower() in allowed
+        host = (self.headers.get("Host") or "").lower()
+        return host == f"{short_hostname()}.home:{port}" or bool(re.fullmatch(r"(localhost|127\.0\.0\.1)(:\d+)?", host))
 
     def _send(self, code, body, ctype="application/json"):
         data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
@@ -592,6 +733,10 @@ class Handler(BaseHTTPRequestHandler):
                 save_registry(update_app(load_registry(), body.get("old_name"), **fields))
             elif path == "/api/apps/remove":
                 save_registry(remove_app(load_registry(), body.get("name")))
+            elif path == "/api/forward":
+                forward_port(body.get("port"))
+            elif path == "/api/unforward":
+                unforward_port(body.get("port"))
             elif path == "/api/terminate":
                 try:
                     port, pid = int(body.get("port")), int(body.get("pid"))
@@ -610,22 +755,29 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, {"ok": True})
 
 
-def _is_apps_server(port):
+def _page_server(port):
+    """The build of the proxy-hub page server on PORT ("" if it's too old to say), or
+    None if that's something else."""
     import urllib.request
     req = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", headers={"Host": f"localhost:{port}"})
     try:
         with urllib.request.urlopen(req, timeout=3) as r:
-            return "unregistered" in json.load(r)
+            st = json.load(r)
+        return st.get("build", "") if "unregistered" in st else None
     except Exception:
-        return False
+        return None
 
 
 def serve(port, background):
     if port_open(port):
-        if _is_apps_server(port):
+        build = _page_server(port)
+        if build is None:
+            raise AppsError(f"port {port} is in use by something else. Pick another with --port")
+        if build == BUILD or not background:
             print(f"proxy-hub is already serving on http://localhost:{port}/")
             return 0
-        raise AppsError(f"port {port} is in use by something else. Pick another with --port")
+        # It's running another version, from before an update. Apps it started live on.
+        terminate_port(port)
     if background:
         os.makedirs(state_dir(), exist_ok=True)
         with open(os.path.join(state_dir(), "server.log"), "ab") as log:
@@ -672,6 +824,11 @@ Commands:
   stop NAME              stop an app that proxy-hub started, with everything it started.
   terminate PORT         end whatever of yours is listening on PORT, even if proxy-hub
                          didn't start it.
+  forward PORT           also forward a port that isn't registered to laptops running
+                         'proxy-browser --tab', as the page's Forward button does.
+                         Registered apps are always forwarded.
+  unforward PORT         undo that.
+  ports [opts]           print the ports to forward. See 'proxy-hub ports --help'.
   serve [opts]           serve the page. See 'proxy-hub serve --help'.
   url [--port PORT]      print the page's address: http://HOST.home:PORT/ when that name
                          points at this host, else http://localhost:PORT/. proxy-browser
@@ -684,6 +841,7 @@ What it changes:
   - The list:            ~/.config/proxy-hub/apps.json ($XDG_CONFIG_HOME/proxy-hub).
   - Started apps:        ~/.local/state/proxy-hub/NAME.pid and NAME.log ($XDG_STATE_HOME/proxy-hub).
     An app keeps running after the page or your shell closes, until 'proxy-hub stop'.
+  - Extra forwards:      forwards.json there, and clients/ for the connected laptops.
   - The page listens on 127.0.0.1 only, port {DEFAULT_PORT}, so you reach it through
     proxy-browser's ssh proxy. To use http://HOST.home:{DEFAULT_PORT}/ rather than
     localhost, add this line to /etc/hosts here (needs sudo):
@@ -693,6 +851,7 @@ Examples:
   proxy-hub add docs 3000 -d "project docs" -c "npm run dev" -C ~/src/docs
   proxy-hub start docs
   proxy-hub ls
+  proxy-hub forward 5173
   proxy-hub serve --background
 """
 
@@ -742,6 +901,19 @@ def build_parser():
             description="End the process of yours that is listening on PORT: TERM, then KILL after 5 seconds. "
                         "Unlike stop, it works on processes proxy-hub didn't start, and it doesn't ask first.")
     s.add_argument("port", type=int, help="the port the process listens on, as in 'proxy-hub ls'.")
+    for name, what in (("forward", "Forward PORT to laptops running 'proxy-browser --tab', though it isn't a registered "
+                        "app. It stays forwarded, whatever listens on it, until 'proxy-hub unforward PORT'."),
+                       ("unforward", "Stop forwarding PORT. Registered apps stay forwarded until you remove them.")):
+        s = sub(subs, name, f"proxy-hub {name} PORT", f"Examples:\n  proxy-hub {name} 5173", description=what)
+        s.add_argument("port", help="the port, on this host.")
+    s = sub(subs, "ports", "proxy-hub ports [--port PORT] [--follow [--client NAME]]", "Examples:\n  proxy-hub ports",
+            description="Print the ports a laptop should forward, on one line: the page's, then the others.")
+    s.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"the page's port. Default: {DEFAULT_PORT}.")
+    s.add_argument("--follow", action="store_true",
+                   help="keep running, and print a new line when they change. proxy-browser uses this: it reports "
+                        "back on stdin with lines like 'forwarded 7000 3000 busy 5173'. Ends when stdin closes.")
+    s.add_argument("--client", default="laptop", help="with --follow, the laptop's name, to show on the page. "
+                   "A second connection with the same name replaces the first. Default: laptop.")
     s = sub(subs, "serve", "proxy-hub serve [--port PORT] [--background]",
             "Examples:\n  proxy-hub serve                 run in this terminal; Ctrl-C stops it\n"
             "  proxy-hub serve --background    start it if it isn't already running, and return",
@@ -749,7 +921,8 @@ def build_parser():
     s.add_argument("--port", type=int, default=DEFAULT_PORT,
                    help=f"port for the page. Default: {DEFAULT_PORT}. Change it if something else uses it.")
     s.add_argument("--background", action="store_true",
-                   help="start the server with nohup and return; does nothing if it's already running. "
+                   help="start the server with nohup and return; does nothing if it's already running, "
+                        "unless that's an older version, which it replaces. "
                         "Its output goes to ~/.local/state/proxy-hub/server.log.")
     s = sub(subs, "url", "proxy-hub url [--port PORT]", "Examples:\n  proxy-hub url",
             description="Print the page's address, as proxy-browser should open it.")
@@ -783,7 +956,7 @@ def print_ls():
     elif st["unregistered"]:
         print("\nListening, not registered:")
         for u in st["unregistered"]:
-            print(f"  :{u['port']:<5}  {u['cmd']}")
+            print(f"  :{u['port']:<5}  {'(forwarded)  ' if u['forward'] else ''}{u['cmd'] or '(nothing is listening)'}")
 
 
 def main(argv):
@@ -821,6 +994,19 @@ def main(argv):
     elif args.cmd == "terminate":
         pid = terminate_port(args.port)
         print(f"Terminated pid {pid}, which was listening on port {args.port}.")
+    elif args.cmd == "forward":
+        forward_port(args.port)
+        print(f"Port {args.port} is forwarded to laptops running 'proxy-browser --tab'.")
+    elif args.cmd == "unforward":
+        unforward_port(args.port)
+        if int(args.port) in wanted_ports(DEFAULT_PORT):
+            raise AppsError(f"port {args.port} is still forwarded, because it's registered. 'proxy-hub rm' removes it")
+        print(f"Port {args.port} is no longer forwarded.")
+    elif args.cmd == "ports":
+        if args.follow:
+            follow_ports(args.port, args.client)
+        else:
+            print(*wanted_ports(args.port))
     elif args.cmd == "serve":
         return serve(args.port, args.background)
     elif args.cmd == "url":
